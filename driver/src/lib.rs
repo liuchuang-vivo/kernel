@@ -16,6 +16,7 @@
 #![cfg_attr(compatible_old_toolchain, feature(const_nonnull_new))]
 
 pub mod clock_control;
+pub mod dma;
 pub mod gpio;
 pub mod hwinfo;
 pub mod i2c;
