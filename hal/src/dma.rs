@@ -15,8 +15,12 @@
 //! DMA subsystem hardware abstraction layer.
 //!
 //! Models the Linux dmaengine provider-consumer split:
-//! - [`DmaChannel`] trait plays the role of `struct dma_device` (method-set
-//!   contract that a controller driver implements).
+//! - [`DmaController`] trait plays the role of `struct dma_device`: it owns
+//!   a block's channel pool and is the unit a board registers as a singleton
+//!   (the "DMA device" surface for `request_channel`/`release_channel`).
+//! - [`DmaChannel`] trait plays the role of `struct dma_chan`: the
+//!   per-channel method-set contract that a controller driver implements for
+//!   each channel type it exposes.
 //! - The associated [`DmaChannel::Desc`] type plays the role of
 //!   `dma_async_tx_descriptor`: the concrete descriptor layout is SoC-private
 //!   and stays inside the driver crate, invisible to this layer.
@@ -265,8 +269,10 @@ impl Default for DmaSlaveConfig {
 /// DMA channel contract.
 ///
 /// A controller driver implements this trait for each channel type it
-/// exposes. The trait inherits [`PlatPeri`] (for clock/reset gating) and
-/// [`Configuration`]`<`[`DmaSlaveConfig`]`>` (for direction/peripheral
+/// exposes — the controller itself (the `struct dma_device` analogue, owning
+/// the channel pool and the `request_channel`/`release_channel` surface) is
+/// [`DmaController`]. The trait inherits [`PlatPeri`] (for clock/reset gating)
+/// and [`Configuration`]`<`[`DmaSlaveConfig`]`>` (for direction/peripheral
 /// selection), mirroring how UART/SPI/I2C compose their capability traits.
 ///
 /// It deliberately does **not** inherit [`crate::HasInterruptReg`]: DMA
@@ -292,6 +298,30 @@ pub trait DmaChannel: PlatPeri + Configuration<DmaSlaveConfig> {
     /// SoC-private descriptor type. Layout and bit-field encoding are
     /// defined by the driver crate; this layer never inspects them.
     type Desc: Copy + Default;
+
+    /// Index of this channel within its [`DmaController`]'s pool.
+    ///
+    /// Drivers backed by a const-generic channel type (e.g.
+    /// `Esp32c6GdmaChannel<const CH: usize>`) implement this as a trivial
+    /// `CH` constant — the channel *is* its index, baked into the type at
+    /// construction time, so no runtime state is consulted. This makes the
+    /// acquired-channel reference a complete handle on its own: a
+    /// controller's `release_channel` can recover the slot index from the
+    /// channel reference alone (no separate `DmaChannelHandle` wrapper
+    /// needed), which keeps the HAL surface to a single `&'static Self::Channel`
+    /// — the same shape every other peripheral in the kernel already uses.
+    ///
+    /// # Why the trait owns this, not the controller
+    ///
+    /// A controller cannot recover the index from a `&'static dyn DmaChannel`
+    /// by pointer comparison: distinct `static` ZST channels may coalesce to
+    /// the same data address (verified — Rust merges ZST statics), so the
+    /// only sound route is to ask the channel itself. Putting `idx` on the
+    /// channel type makes the const-generic `<0>/<1>/<2>` carry the answer
+    /// into the trait object's vtable: each monomorphization returns its own
+    /// compile-time constant, and `dyn` dispatch routes to the correct one
+    /// (the vtables differ even when the data pointers do not).
+    fn idx(&self) -> usize;
 
     /// Return this channel's capability set (see [`DmaCaps`]).
     ///
@@ -399,12 +429,15 @@ pub trait DmaChannel: PlatPeri + Configuration<DmaSlaveConfig> {
     /// `descs[widx] = DmaDescriptor::for_tx(new_buf, len, true)` rewrite.
     fn refill(&self, desc: &mut Self::Desc, buf: &mut [u8], eof: bool);
 
-    /// Index of the ring segment the DMA is currently processing,
-    /// relative to `ring_base`.
+    /// Index of the ring segment the DMA is currently processing, relative
+    /// to the ring base recorded by [`prepare_ring`](DmaChannel::prepare_ring).
     ///
-    /// On ESP32-C6 this reads `OUT_STATE[17:0]` (the descriptor address the
-    /// DMA is on), subtracts `ring_base`, and divides by
-    /// `size_of::<Desc>`. On GD32's M0/M1 ping-pong it returns 0/1.
+    /// The driver reads its *own* stored `ring_base` / `nsegs` (written by
+    /// `prepare_ring`) — the caller does not supply them. On ESP32-C6 this
+    /// reads `OUT_STATE[17:0]` (the descriptor address the DMA is on),
+    /// subtracts the stored `ring_base`, and divides by
+    /// `size_of::<Desc>`. On GD32's M0/M1 ping-pong it returns 0/1 from the
+    /// driver's own state.
     ///
     /// Returns 0 when no ring is currently armed (driver-defined: returns
     /// the stored `cyclic_last` or 0 when `cyclic_nsegs == 0`).
@@ -512,7 +545,7 @@ pub trait DmaChannel: PlatPeri + Configuration<DmaSlaveConfig> {
     /// # Interrupt-driven M2M (status)
     ///
     /// This trait models **only** the poll-style M2M path. Interrupt-driven
-    /// M2M completion was needed by `/dev/gdma_test`'s IRQ path and is
+    /// M2M completion was needed by `/dev/dma_controller`'s IRQ path and is
     /// currently realized as a **driver-specific inherent method**
     /// (`Esp32c6GdmaChannel::m2m_transfer_irq`) that bypasses the portable
     /// `dyn DmaChannel` facade — the consumer names the concrete SoC type.
@@ -545,7 +578,7 @@ pub trait DmaChannel: PlatPeri + Configuration<DmaSlaveConfig> {
     /// that reference, never naming the concrete driver channel type. This is
     /// the portable M2M entry point (mirrors how Linux's
     /// `device_prep_dma_memcpy` is reached through `dmaengine` rather than a
-    /// per-vendor symbol); see `/dev/gdma_test` for the in-kernel consumer.
+    /// per-vendor symbol); see `/dev/dma_controller` for the in-kernel consumer.
     fn m2m_transfer(&self, src: &mut [u8], dst: &mut [u8]) -> crate::err::Result<()> {
         let _ = (self, src, dst);
         Err(crate::err::HalError::NotSupport)

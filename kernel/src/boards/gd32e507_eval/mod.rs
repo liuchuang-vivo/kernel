@@ -132,3 +132,5 @@ static UART0_ISR: Gd32e5xUartIsr<0x4001_3800, crate::drivers::serial::Serial> =
         tx_isr: Some(crate::drivers::serial::Serial::xmitchars),
         rx_isr: Some(crate::drivers::serial::Serial::recvchars),
     };
+
+pub(crate) fn init_devices() {}

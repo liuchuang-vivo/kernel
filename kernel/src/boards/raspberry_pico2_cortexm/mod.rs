@@ -171,3 +171,5 @@ pub(crate) fn init_i2c_bus() {
         }
     }
 }
+
+pub(crate) fn init_devices() {}

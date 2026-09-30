@@ -183,3 +183,5 @@ pub(crate) fn send_ipi(hart: usize) {
 pub(crate) fn clear_ipi(hart: usize) {
     MyMsip::clear_ipi(hart)
 }
+
+pub(crate) fn init_devices() {}

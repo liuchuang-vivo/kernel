@@ -23,6 +23,7 @@ config SOC_ESP32C6
     default y
     select RISCV
     select HAS_MIE
+    select DMA_CONTROLLER
 
 config NUM_IRQS
     default 31

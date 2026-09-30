@@ -45,38 +45,38 @@ core::arch::global_asm!(
 .option norvc
 
 _vector_table:
-    j {trap_entry}          // 0: Exception 
-    j {trap_entry}          
-    j {trap_entry}          
-    j {trap_entry}          
-    j {trap_entry}          
-    j {trap_entry}          
-    j {trap_entry}          
-    j {trap_entry}          
-    j {trap_entry}          
-    j {trap_entry}          
-    j {trap_entry}          
-    j {trap_entry}          
-    j {trap_entry}          
-    j {trap_entry}          
-    j {trap_entry}          
-    j {trap_entry}          
-    j {trap_entry}          
-    j {trap_entry}          
-    j {trap_entry}          
-    j {trap_entry}          
-    j {trap_entry}          
-    j {trap_entry}          
-    j {trap_entry}          
-    j {trap_entry}          
-    j {trap_entry}          
-    j {trap_entry}          
-    j {trap_entry}          
-    j {trap_entry}          
-    j {trap_entry}          
-    j {trap_entry}          
-    j {trap_entry}          
-    j {trap_entry}          
+    j {trap_entry}          // 0: Exception
+    j {trap_entry}
+    j {trap_entry}
+    j {trap_entry}
+    j {trap_entry}
+    j {trap_entry}
+    j {trap_entry}
+    j {trap_entry}
+    j {trap_entry}
+    j {trap_entry}
+    j {trap_entry}
+    j {trap_entry}
+    j {trap_entry}
+    j {trap_entry}
+    j {trap_entry}
+    j {trap_entry}
+    j {trap_entry}
+    j {trap_entry}
+    j {trap_entry}
+    j {trap_entry}
+    j {trap_entry}
+    j {trap_entry}
+    j {trap_entry}
+    j {trap_entry}
+    j {trap_entry}
+    j {trap_entry}
+    j {trap_entry}
+    j {trap_entry}
+    j {trap_entry}
+    j {trap_entry}
+    j {trap_entry}
+    j {trap_entry}
     ",
     trap_entry = sym trap_entry,
 );
@@ -401,3 +401,5 @@ pub(crate) fn init_gpio() {
     )
     .expect("Failed to register led_r");
 }
+
+pub(crate) fn init_devices() {}

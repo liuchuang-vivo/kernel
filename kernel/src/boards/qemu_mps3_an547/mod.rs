@@ -131,3 +131,5 @@ pub static CMSDK_TX_ISR: CmsdkTxIsr<
     data: &crate::drivers::serial::TTY_SERIAL,
     handler: Some(crate::drivers::serial::Serial::xmitchars),
 };
+
+pub(crate) fn init_devices() {}

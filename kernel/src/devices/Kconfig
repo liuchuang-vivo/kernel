@@ -8,6 +8,14 @@ config I2C_CORE
     default n
     bool "enable i2c core"
 
+config DMA_CONTROLLER
+    default n
+    bool "Enable /dev/dma_controller device"
+    help
+      Enable the generic /dev/dma_controller device, exposing the board's
+      DMA controller to userspace. Boards select this when their SoC
+      exposes a DMA controller and registers a dma0 singleton.
+
 config SPI_FLASH_SECTOR_SIZE
     int "SPI flash logical sector size"
     default 512

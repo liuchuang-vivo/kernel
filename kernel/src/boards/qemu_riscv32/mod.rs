@@ -115,3 +115,5 @@ static UART0_ISR: Ns16x50Isr<
     Some(crate::drivers::serial::Serial::xmitchars),
     Some(crate::drivers::serial::Serial::recvchars),
 );
+
+pub(crate) fn init_devices() {}

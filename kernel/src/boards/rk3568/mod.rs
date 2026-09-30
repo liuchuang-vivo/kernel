@@ -80,3 +80,5 @@ impl IsrDesc for TimerIrq {
         crate::time::handle_clock_interrupt();
     }
 }
+
+pub(crate) fn init_devices() {}

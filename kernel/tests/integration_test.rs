@@ -31,6 +31,7 @@ mod test_futex;
 mod test_semaphore;
 #[cfg(enable_vfs)]
 mod test_vfs;
+mod dma;
 
 /// Unstable rust custom test framework test runner
 pub fn kernel_test_runner(tests: &[&dyn Fn()]) {

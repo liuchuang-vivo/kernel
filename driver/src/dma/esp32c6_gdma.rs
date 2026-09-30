@@ -40,13 +40,23 @@
 //! the per-field analysis.
 
 use blueos_hal::dma::{
-    DmaCallback, DmaCaps, DmaChannel, DmaDirection, DmaEvent, DmaSlaveConfig,
+    DmaCallback, DmaCaps, DmaChannel, DmaController, DmaDirection,
+    DmaEvent, DmaSlaveConfig,
 };
-use blueos_hal::{err::Result, isr::IsrDesc, Configuration, PlatPeri};
+use blueos_hal::{
+    err::{HalError, Result},
+    isr::IsrDesc,
+    Configuration, PlatPeri,
+};
 // Architecture-agnostic IRQ primitives. The driver depends on the arch
 // *abstraction* layer only — never on a concrete architecture — so adding
 // a future ARM path needs no driver change.
 use arch_crate::{disable_local_irq_save, enable_local_irq_restore};
+use core::sync::atomic::AtomicUsize;
+// `Ordering` is no longer imported as a bare name: the channel-pool
+// exclusivity primitives now go through `blueos_hal::dma::claim_channel` /
+// `release_channel_bit` (which use fully-qualified orderings), and the
+// remaining fences below are written as `core::sync::atomic::Ordering::*`.
 
 use crate::static_ref::StaticRef;
 use tock_registers::{
@@ -453,7 +463,7 @@ impl DmaDescriptor {
 ///
 /// `service_interrupt` (ISR) and `set_callback` / `prepare_ring` /
 /// `prepare_chain` / `start` (thread) may run concurrently. Field-by-field:
-/// - `ring_base` / `cyclic_nsegs` / `oneshot_cookie` / `first_desc` /
+/// - `ring_base` / `cyclic_nsegs` / `first_desc` /
 ///   `direction` / `peri` / `prepared`: thread writes once before
 ///   `enable_interrupt`, ISR reads only after. Ordered by the
 ///   prepare→enable sequence; additionally wrapped in an irq-save for
@@ -463,9 +473,6 @@ impl DmaDescriptor {
 ///   by `disable_local_irq_save` / `enable_local_irq_restore`.
 struct ChanState {
     callback: Option<DmaCallback>,
-    /// oneshot: cookie reported on `OneshotDone` (0 reserved for "not
-    /// submitted"); written by `prepare_chain`, read by the ISR.
-    oneshot_cookie: usize,
     /// cyclic: index of the last segment already reported, for incremental
     /// dispatch (avoids under-reporting when the DMA crosses several
     /// segments between ISRs). ISR-exclusive.
@@ -497,7 +504,6 @@ static mut CHAN_STATE: [ChanState; 3] = [ChanState::NULL, ChanState::NULL, ChanS
 impl ChanState {
     const NULL: ChanState = ChanState {
         callback: None,
-        oneshot_cookie: 0,
         cyclic_last: 0,
         cyclic_nsegs: 0,
         ring_base: core::ptr::null(),
@@ -564,7 +570,6 @@ impl<const CH: usize> Esp32c6GdmaChannel<CH> {
 
     // ── RX (in) primitives ───────────────────────────────────────────
 
-    #[allow(dead_code)]
     fn reset_rx() {
         let ch = channel_regs::<CH>();
         ch.in_conf0.write(InConf0::IN_RST::SET);
@@ -899,8 +904,8 @@ impl<const CH: usize> Esp32c6GdmaChannel<CH> {
         // TX descriptor and the engine walks `next`. Stack-local descriptors
         // would be reclaimed on return and that writeback would clobber
         // whatever the caller's frame now holds at the same address —
-        // observed in practice as a Load Access Fault (mcause 0x5) in
-        // `run_irq_test`'s verification loop, where the `rx` slice pointer
+        // observed in practice as a Load Access Fault (mcause 0x5) in the
+        // IRQ-driven M2M verification path, where the `rx` slice pointer
         // got overwritten with the writeback value `0x40100100` (= owner=0 |
         // suc_eof<<30 | length=0x100<<12 | size=0x100). Each
         // monomorphization of `CH` gets its own pair; the M2M test runs
@@ -1004,6 +1009,161 @@ impl<const CH: usize> Esp32c6GdmaChannel<CH> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────
+//  Controller type — the `DmaController` (dma_device) surface
+// ─────────────────────────────────────────────────────────────────────────
+
+/// ESP32-C6 GDMA controller — the unit a board registers as a singleton
+/// (the "DMA device") and the surface for [`DmaController::request_channel`]
+/// / [`DmaController::release_channel`].
+///
+/// Zero-sized: owns no per-channel state (that lives in [`CHAN_STATE`],
+/// indexed by channel number). Exists to hand out `&'static dyn DmaChannel`
+/// references to the existing [`Esp32c6GdmaChannel`]`<N>` ZST singletons the
+/// board instantiates, and to track exclusive-use ownership of those channels
+/// in the [`BUSY`] bitmap.
+///
+/// # Layout
+///
+/// ```text
+///   Esp32c6Gdma (ZST controller, board singleton)
+///   ├── CHAN_STATE[0..3]   (per-channel FSM state, indexed by CH)
+///   ├── CH0/CH1/CH2        (static ZST channels handed out by `channel()`)
+///   └── BUSY               (AtomicUsize bitmask: bit `1<<idx` = checked out)
+/// ```
+///
+/// The board-level `DMA0_TX` / `DMA0_RX` channel singletons (CH=0) remain the
+/// `&'static` sources the [`DmaChanIsr`] dispatchers bind to by name — this
+/// controller is a *parallel* access path for new consumers, not a
+/// replacement for the ISR-bound singletons.
+pub struct Esp32c6Gdma;
+
+unsafe impl Send for Esp32c6Gdma {}
+unsafe impl Sync for Esp32c6Gdma {}
+
+impl Esp32c6Gdma {
+    /// Construct the controller singleton. Const so the board's
+    /// `define_peripheral!` can place it in a `static`.
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+/// Bit `1 << idx` set when channel `idx` is checked out via
+/// [`DmaController::request_channel`]. Drives the exclusive-use invariant
+/// that the HAL trait cannot enforce itself (no heap / no `Mutex` in the HAL
+/// crate). Accessed with `AcqRel`/`Acquire`/`Release` orderings: a successful
+/// `compare_exchange(0, bit)` acquires a slot and orders the subsequent
+/// hand-out of the `&'static` channel; `fetch_and(!bit, Release)` on release
+/// publishes the FSM reset done in `release_channel` before the slot is free
+/// for re-acquisition.
+static BUSY: AtomicUsize = AtomicUsize::new(0);
+
+impl PlatPeri for Esp32c6Gdma {
+    fn enable(&self) {
+        // Reuse the existing block-level init hook (clock gating is done by
+        // the board's system init today; `init_dma` is the hook for the day
+        // PCR gating is wired into the driver).
+        Esp32c6GdmaChannel::<0>::init_dma();
+    }
+    fn disable(&self) {}
+}
+
+impl DmaController for Esp32c6Gdma {
+    // Pin the channel element to `dyn DmaChannel<Desc = DmaDescriptor, Target =
+    // ()>`: the three ZST channel singletons (`Esp32c6GdmaChannel<0/1/2>`) all
+    // share the `DmaDescriptor` layout and a `Target = ()` configuration, so a
+    // single trait object abstracts away the per-index const generic without
+    // the caller having to name it. Constructed here at the driver boundary
+    // — where `DmaDescriptor` is in scope — so the HAL trait never names a
+    // SoC-private type.
+    type Channel = dyn DmaChannel<Desc = DmaDescriptor, Target = ()>;
+
+    fn num_channels(&self) -> usize {
+        3
+    }
+
+    fn channel(&self, idx: usize) -> Option<&'static Self::Channel> {
+        // Const-generic indexing: a `const [&dyn DmaChannel; 3]` is not
+        // constructible (`dyn`-trait-object references aren't const-eval
+        // friendly), so fall back to a `match` over `static` ZST channel
+        // values. Each arm returns a `&'static` reference to a pre-existing
+        // ZST singleton that coerces to `Self::Channel` — the controller does
+        // not own or allocate them.
+        static CH0: Esp32c6GdmaChannel<0> = Esp32c6GdmaChannel::<0>::new();
+        static CH1: Esp32c6GdmaChannel<1> = Esp32c6GdmaChannel::<1>::new();
+        static CH2: Esp32c6GdmaChannel<2> = Esp32c6GdmaChannel::<2>::new();
+        match idx {
+            0 => Some(&CH0),
+            1 => Some(&CH1),
+            2 => Some(&CH2),
+            _ => None,
+        }
+    }
+
+    fn request_channel(&self, want: DmaCaps) -> Result<&'static Self::Channel> {
+        // Walk channels in index order; take the first matching channel
+        // that is not currently busy. The HAL `claim_channel` helper does the
+        // `fetch_or(bit)` exclusivity test (see its doc for the
+        // `compare_exchange`-vs-`fetch_or` pitfall it avoids). This
+        // overrides the default `request_channel` (which returns
+        // `NotSupport`) to add the exclusivity tracking the HAL trait
+        // cannot do alone.
+        //
+        // The channel reference is returned as-is — it is the complete
+        // handle: the consumer drives the channel through `DmaChannel`
+        // trait methods, and `release_channel` recovers the slot index via
+        // `DmaChannel::idx` (a compile-time `CH` constant monomorphized per
+        // channel type) rather than from a wrapper struct. The ZST data
+        // pointers of `CH0`/`CH1`/`CH2` may coalesce (Rust merges ZST
+        // statics), so pointer comparison in `release_channel` would be
+        // unsound; the trait's `idx()` — dispatched through the
+        // monomorphization-specific vtable — is the sound route.
+        let mut i = 0;
+        while i < self.num_channels() {
+            if let Some(ch) = self.channel(i) {
+                if ch.capabilities().contains(want) {
+                    if blueos_hal::dma::claim_channel(&BUSY, i) {
+                        return Ok(ch);
+                    }
+                }
+            }
+            i += 1;
+        }
+        // Either no channel matched `want` (find_channel would have returned
+        // None) or every matching channel is checked out. Distinguish them so
+        // a capability mismatch surfaces as NotSupport (actionable: caller
+        // asked for something the controller can't do) while exhaustion
+        // surfaces as Busy (actionable: caller may retry).
+        if self.find_channel(want).is_none() {
+            Err(HalError::NotSupport)
+        } else {
+            Err(HalError::Busy)
+        }
+    }
+
+    fn release_channel(&self, channel: &'static Self::Channel) {
+        // Reset the channel FSM so the next requester gets a clean state:
+        // `terminate()` breaks the ring / waits total-EOF / clears the
+        // `prepared` flag (see `DmaChannel::terminate`). Ignore its result —
+        // release must not strand the channel in a busy state even if
+        // terminate fails (e.g. the transfer already completed). The busy bit
+        // is cleared afterwards (via `release_channel_bit`, `Release` ordering)
+        // so the FSM reset is published before the slot becomes re-acquirable.
+        //
+        // The slot index is recovered from the channel itself via
+        // `DmaChannel::idx` — the const-generic `Esp32c6GdmaChannel<CH>`
+        // returns `CH`, so no separate handle carries the index. This is the
+        // reason `idx` lives on the `DmaChannel` trait: the controller cannot
+        // recover it from a `&'static dyn DmaChannel` by pointer comparison
+        // (ZST static coalescence), but the trait object's vtable routes
+        // `idx()` to the correct monomorphization.
+        let idx = channel.idx();
+        let _ = channel.terminate();
+        blueos_hal::dma::release_channel_bit(&BUSY, idx);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────
 //  HAL trait impls
 // ─────────────────────────────────────────────────────────────────────────
 
@@ -1044,6 +1204,19 @@ impl<const CH: usize> Configuration<DmaSlaveConfig> for Esp32c6GdmaChannel<CH> {
 
 impl<const CH: usize> DmaChannel for Esp32c6GdmaChannel<CH> {
     type Desc = DmaDescriptor;
+
+    /// The channel index baked into this type at construction — `CH` is a
+    /// const-generic parameter, so this is a compile-time constant with no
+    /// runtime state lookup. This is the load-bearing fact that lets the
+    /// controller's `release_channel` recover the slot index from a
+    /// `&'static dyn DmaChannel` without a separate `DmaChannelHandle`
+    /// wrapper: the index travels through the trait object's vtable (each
+    /// monomorphization `<0>`/`<1>`/`<2>` returns its own `CH` constant),
+    /// routing correctly even though the ZST data pointers of the three
+    /// channel singletons may coalesce.
+    fn idx(&self) -> usize {
+        CH
+    }
 
     fn capabilities(&self) -> DmaCaps {
         // `DmaCaps` is a dependency-free newtype (no BitOr impl) so the
@@ -1086,14 +1259,17 @@ impl<const CH: usize> DmaChannel for Esp32c6GdmaChannel<CH> {
         // `next` is left untouched (ring linkage stays intact).
     }
 
-    fn current_segment(
-        &self,
-        ring_base: *const DmaDescriptor,
-        nsegs: usize,
-    ) -> usize {
+    fn current_segment(&self) -> usize {
+        let st = state(CH);
+        // SAFETY: reads are ordered after `prepare_ring`'s irq-save write by
+        // the prepare→enable sequence; the ISR is the caller.
+        let (base, nsegs) = unsafe { ((*st).ring_base, (*st).cyclic_nsegs) };
+        if nsegs == 0 {
+            return 0;
+        }
         let dma_addr = Self::read_outlink_dscr_addr() as usize;
-        let base = ring_base as usize;
-        let idx = dma_addr.saturating_sub(base) / core::mem::size_of::<DmaDescriptor>();
+        let idx = (dma_addr.saturating_sub(base as usize))
+            / core::mem::size_of::<DmaDescriptor>();
         idx % nsegs
     }
 
@@ -1120,7 +1296,6 @@ impl<const CH: usize> DmaChannel for Esp32c6GdmaChannel<CH> {
             (*st).ring_base = first;
             (*st).cyclic_nsegs = nsegs;
             (*st).cyclic_last = 0;
-            (*st).oneshot_cookie = 0;
             (*st).first_desc = first;
             (*st).direction = cfg.direction;
             (*st).peri = cfg.periph.0;
@@ -1147,7 +1322,6 @@ impl<const CH: usize> DmaChannel for Esp32c6GdmaChannel<CH> {
         unsafe {
             (*st).cyclic_nsegs = 0;
             (*st).cyclic_last = 0;
-            (*st).oneshot_cookie = 0;
             (*st).first_desc = first;
             (*st).direction = cfg.direction;
             (*st).peri = cfg.periph.0;
@@ -1202,8 +1376,14 @@ impl<const CH: usize> DmaChannel for Esp32c6GdmaChannel<CH> {
         Ok(())
     }
 
-    fn restart(&self) {
+    fn restart(&self) -> Result<()> {
+        // ESP32-C6 `restart_tx` is an unconditional `OUTLINK_RESTART::SET`
+        // register write; the hardware treats a restart when not parked on
+        // a refilled descriptor as a no-op, so this returns `Ok(())` under
+        // the "silent no-op when unparked" policy documented on the trait
+        // (the caller is responsible for preceding this with `refill`).
         Self::restart_tx();
+        Ok(())
     }
 
     fn terminate(&self) -> Result<()> {
@@ -1216,7 +1396,6 @@ impl<const CH: usize> DmaChannel for Esp32c6GdmaChannel<CH> {
         unsafe {
             (*st).cyclic_nsegs = 0;
             (*st).cyclic_last = 0;
-            (*st).oneshot_cookie = 0;
             (*st).first_desc = core::ptr::null();
             (*st).prepared = false;
             (*st).direction = DmaDirection::MemToMem;
@@ -1274,11 +1453,11 @@ impl<const CH: usize> DmaChannel for Esp32c6GdmaChannel<CH> {
             int.clr.set(OutInt::OUT_TOTAL_EOF.val(1).value);
             let st = state(CH);
             // SAFETY: ISR-exclusive on single-core, no nested IRQ. The
-            // `oneshot_cookie` was written by `prepare_chain` before
+            // `callback` was installed by `set_callback` before
             // enable_interrupt (release/acquire ordering).
-            let (cookie, cb) = unsafe { ((*st).oneshot_cookie, (*st).callback) };
+            let cb = unsafe { (*st).callback };
             if let Some(cb) = cb {
-                cb(DmaEvent::OneshotDone(cookie));
+                cb(DmaEvent::OneshotDone);
             }
         }
 
@@ -1287,11 +1466,11 @@ impl<const CH: usize> DmaChannel for Esp32c6GdmaChannel<CH> {
             int.clr.set(OutInt::OUT_EOF.val(1).value);
             let st = state(CH);
             // SAFETY: ISR-exclusive; cyclic_last is only touched here.
-            let (nsegs, last, base, cb) = unsafe {
-                ((*st).cyclic_nsegs, (*st).cyclic_last, (*st).ring_base, (*st).callback)
+            let (nsegs, last, cb) = unsafe {
+                ((*st).cyclic_nsegs, (*st).cyclic_last, (*st).callback)
             };
             if nsegs > 0 {
-                let cur = self.current_segment(base, nsegs);
+                let cur = self.current_segment();
                 // Incremental dispatch: report every segment between the
                 // last reported one and the one the DMA is now on. This
                 // avoids under-reporting when the DMA crosses several
@@ -1333,9 +1512,9 @@ impl<const CH: usize> DmaChannel for Esp32c6GdmaChannel<CH> {
             in_int.clr.set(InInt::IN_SUC_EOF.val(1).value);
             let st = state(CH);
             // SAFETY: ISR-exclusive on single-core, no nested IRQ.
-            let (cookie, cb) = unsafe { ((*st).oneshot_cookie, (*st).callback) };
+            let cb = unsafe { (*st).callback };
             if let Some(cb) = cb {
-                cb(DmaEvent::OneshotDone(cookie));
+                cb(DmaEvent::OneshotDone);
             }
         }
 
@@ -1356,9 +1535,14 @@ impl<const CH: usize> DmaChannel for Esp32c6GdmaChannel<CH> {
     /// [`Esp32c6GdmaChannel::m2m_transfer_impl`] above; exposing it through
     /// the trait lets a generic client call
     /// [`DmaChannel::m2m_transfer`](blueos_hal::dma::DmaChannel::m2m_transfer)
-    /// without naming the concrete `Esp32c6GdmaChannel` type — the same
-    /// decoupling Linux's `device_prep_dma_memcpy` gives `dmatest`.
-    fn m2m_transfer(src: &mut [u8], dst: &mut [u8]) -> Result<()> {
+    /// without naming the concrete `Esp32c6GdmaChannel` type — including
+    /// through a `&'static dyn DmaChannel<..>` acquired via
+    /// [`DmaController::request_channel`], the same decoupling Linux's
+    /// `device_prep_dma_memcpy` gives `dmatest`. The `&self` receiver is
+    /// unused by the delegation: `m2m_transfer_impl` is keyed on the
+    /// compile-time `CH` (static MMIO + `CHAN_STATE[CH]`), and the ZST
+    /// channel's only identity is that `CH`.
+    fn m2m_transfer(&self, src: &mut [u8], dst: &mut [u8]) -> Result<()> {
         Esp32c6GdmaChannel::<CH>::m2m_transfer_impl(src, dst)
     }
 }
