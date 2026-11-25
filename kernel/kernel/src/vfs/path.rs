@@ -13,6 +13,8 @@
 // limitations under the License.
 
 //! Provides utility functions for path processing
+#[cfg(enable_process)]
+use crate::process::current_process;
 use crate::{
     error::{code, Error},
     vfs::{
@@ -28,7 +30,39 @@ use spin::{Mutex as SpinMutex, Once};
 // FIXME: move WORKING_DIR to FsEnv
 static WORKING_DIR: Once<SpinMutex<Arc<Dcache>>> = Once::new();
 
-pub fn get_working_dir() -> Arc<Dcache> {
+/// The owning process's `(cwd, root)` filesystem anchors, if any.
+#[cfg(enable_process)]
+fn cur_process_fs() -> Option<(Arc<Dcache>, Arc<Dcache>)> {
+    current_process().map(|p| (p.cwd(), p.root()))
+}
+
+/// Path-resolution root anchor: the owning process's chroot-equivalent
+/// root if any, else the global vfs root.
+#[cfg(enable_process)]
+pub(crate) fn get_root_for_current() -> Arc<Dcache> {
+    match cur_process_fs() {
+        Some((_, root)) => root,
+        None => get_root_dir().clone(),
+    }
+}
+
+/// Without process support there are no per-process anchors, so path
+/// resolution is always bounded at the global vfs root.
+#[cfg(not(enable_process))]
+pub(crate) fn get_root_for_current() -> Arc<Dcache> {
+    get_root_dir().clone()
+}
+
+/// `(cwd, root)` anchors for a fresh process: both at the vfs root.
+#[cfg(enable_process)]
+pub fn default_process_fs() -> (Arc<Dcache>, Arc<Dcache>) {
+    let root = get_root_dir().clone();
+    (root.clone(), root)
+}
+
+/// The global fallback cwd, used when there is no owning process (boot-time
+/// vfs init, idle threads) and as the only cwd without process support.
+fn global_working_dir() -> Arc<Dcache> {
     WORKING_DIR
         .call_once(|| {
             let dir: &'static Arc<Dcache> = get_root_dir();
@@ -38,8 +72,33 @@ pub fn get_working_dir() -> Arc<Dcache> {
         .clone()
 }
 
+pub fn get_working_dir() -> Arc<Dcache> {
+    #[cfg(enable_process)]
+    if let Some((cwd, _)) = cur_process_fs() {
+        return cwd;
+    }
+    global_working_dir()
+}
+
+pub fn get_working_dir_path() -> String {
+    let cwd = get_working_dir();
+    cwd.path_relative_to(&get_root_for_current())
+        .unwrap_or_else(|| cwd.get_full_path())
+}
+
 pub fn set_working_dir(dir: Arc<Dcache>) -> Result<(), Error> {
-    let mut working_dir = WORKING_DIR.get().unwrap().lock();
+    #[cfg(enable_process)]
+    if let Some(process) = current_process() {
+        process.set_cwd(dir);
+        return Ok(());
+    }
+    // No process context: mutate the global anchor instead.
+    let mut working_dir = WORKING_DIR
+        .call_once(|| {
+            let dir: &'static Arc<Dcache> = get_root_dir();
+            SpinMutex::new(dir.clone())
+        })
+        .lock();
     *working_dir = dir;
     Ok(())
 }
@@ -74,7 +133,7 @@ pub fn lookup_path(path: &str) -> Option<Arc<Dcache>> {
 /// symbolic link is returned as-is. Fails with `ELOOP` when the link chain
 /// exceeds `MAX_SYMLINK_DEPTH`.
 pub fn lookup_path_follow(path: &str, follow: bool) -> Result<Arc<Dcache>, Error> {
-    let root = get_root_dir().clone();
+    let root = get_root_for_current();
     match FilePath::new(path) {
         FilePath::Absolute(path) => lookup_in_dir(&root, root.clone(), path, follow),
         FilePath::Relative(path) => lookup_in_dir(&root, get_working_dir(), path, follow),
@@ -86,13 +145,13 @@ pub fn find_parent_and_name(path: &str) -> Option<(Arc<Dcache>, &str)> {
         FilePath::Relative(path) => {
             let (parent, name) = split_path(path)?;
             let dir = get_working_dir();
-            let root = get_root_dir().clone();
+            let root = get_root_for_current();
             let parent = lookup_in_dir(&root, dir, parent, true).ok()?;
             Some((parent, name))
         }
         FilePath::Absolute(path) => {
             let (parent, name) = split_path(path)?;
-            let root = get_root_dir().clone();
+            let root = get_root_for_current();
             let parent = lookup_in_dir(&root, root.clone(), parent, true).ok()?;
             Some((parent, name))
         }
@@ -286,11 +345,27 @@ pub fn is_valid_path(path: &str) -> bool {
     true
 }
 
+/// One component lookup, bounded at `root`.
+///
+/// `..` at `root` stays at `root`, so no path walk escapes the owning
+/// process's root anchor (chroot-equivalent).
+fn lookup_step(
+    current: &Arc<Dcache>,
+    name: &str,
+    root: &Arc<Dcache>,
+) -> Result<Arc<Dcache>, Error> {
+    if name == ".." && Arc::ptr_eq(current, root) {
+        return Ok(current.clone());
+    }
+    current.lookup(name)
+}
+
 /// Resolve `path` starting from the directory `dir`.
 ///
 /// `dir` must be a directory. An empty `path` resolves to `dir` itself.
-/// Absolute symbolic-link targets restart from `root`. Symbolic links are
-/// followed as described on [`lookup_path_follow`].
+/// Absolute symbolic-link targets restart from `root`, and `..` never walks
+/// above it. Symbolic links are followed as described on
+/// [`lookup_path_follow`].
 fn lookup_in_dir(
     root: &Arc<Dcache>,
     dir: Arc<Dcache>,
@@ -310,7 +385,7 @@ fn lookup_in_dir(
         };
         cursor = next;
         let has_more = peek_has_component(&rest, cursor);
-        let entry = current.lookup(name)?;
+        let entry = lookup_step(&current, name, root)?;
         let is_symlink = entry.type_() == InodeFileType::SymLink;
         if !is_symlink || (!follow && !has_more) {
             if has_more && entry.type_() != InodeFileType::Directory {
