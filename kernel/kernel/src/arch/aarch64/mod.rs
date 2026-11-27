@@ -420,6 +420,54 @@ impl Context {
         self.x0 = val;
         self
     }
+
+    /// Replace the active syscall-return frame with a fresh user image.
+    pub(crate) fn replace_current_user_image(&mut self, entry: usize, stack: usize) {
+        self.init_user(entry, stack);
+        self.x0 = 0;
+        self.x1 = 0;
+        self.x2 = 0;
+        self.x3 = 0;
+        self.x4 = 0;
+        self.x5 = 0;
+        self.x6 = 0;
+        self.x7 = 0;
+        self.x8 = 0;
+        self.x9 = 0;
+        self.x10 = 0;
+        self.x11 = 0;
+        self.x12 = 0;
+        self.x13 = 0;
+        self.x14 = 0;
+        self.x15 = 0;
+        self.x16 = 0;
+        self.x17 = 0;
+        self.x18 = 0;
+        self.x19 = 0;
+        self.x20 = 0;
+        self.x21 = 0;
+        self.x22 = 0;
+        self.x23 = 0;
+        self.x24 = 0;
+        self.x25 = 0;
+        self.x26 = 0;
+        self.x27 = 0;
+        self.x28 = 0;
+        self.fp = 0;
+        self.lr = entry;
+    }
+
+    /// Locate the live EL0 syscall-return frame on the current user thread's
+    /// kernel stack.
+    pub(crate) fn current_el0_svc_frame() -> *mut Context {
+        let current = crate::scheduler::current_thread();
+        let top = current.stack_base() + current.stack_size();
+        let align = core::mem::align_of::<Context>();
+        let size = core::mem::size_of::<Context>();
+        let base = top - (size + align);
+        let padding = (align - base % align) % align;
+        (base + padding) as *mut Context
+    }
 }
 
 impl fmt::Display for Context {

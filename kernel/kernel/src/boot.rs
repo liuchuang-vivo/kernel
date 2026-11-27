@@ -208,16 +208,8 @@ pub(crate) fn run_init_array() {
 }
 
 /// The first user ELF image, embedded into the kernel image at compile time.
-///
-/// The build resolves `EXEC_APP_ELF_PATH` (set in `blueos`'s `rustenv` only for
-/// `qemu_virt64_aarch64`) to the absolute path of the linked `boot_exec_app`
-/// binary and feeds it to `include_bytes!`, so the ELF bytes live in the
-/// kernel's `.rodata`. This bypasses the FAT/virtio/VFS pipeline to validate
-/// the spawn chain with the fewest moving parts; the eventual end state is to
-/// read the image from `/fat/exec_app.elf` via the VFS, at which point this
-/// static and its `rustenv`/`inputs` wiring are removed.
 #[cfg(all(user_mode, target_board = "qemu_virt64_aarch64", not(test)))]
-static EXEC_APP_ELF: &[u8] = include_bytes!(env!("EXEC_APP_ELF_PATH"));
+static LAUNCHER_ELF: &[u8] = include_bytes!(env!("LAUNCHER_ELF_PATH"));
 
 /// Spawn the first user-mode process end to end.
 ///
@@ -258,7 +250,7 @@ fn init_user_app() {
         log::warn!("init_user_app: init_user_stack failed: {}", err);
         return;
     }
-    let start = match aspace.build_user_stack(&[b"exec_app"], &[], &[]) {
+    let start = match aspace.build_user_stack(&[b"exec_launcher"], &[], &[]) {
         Ok(start) => start,
         Err(err) => {
             log::warn!("init_user_app: build_user_stack failed: {}", err);
@@ -271,7 +263,7 @@ fn init_user_app() {
     // issues positional reads over the in-image `.rodata` bytes — no VFS, no
     // virtio, no full-image heap buffer; the bytes flow reader → loader's
     // 512-byte scratch → user pages.
-    let reader = SliceElfReader::new(EXEC_APP_ELF);
+    let reader = SliceElfReader::new(LAUNCHER_ELF);
 
     // Path 3: activate the user table for the duration of the loader pipeline
     // so write_image/zero_image and CodeCache::synchronize translate user VAs

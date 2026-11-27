@@ -148,8 +148,11 @@ unsafe extern "C" fn trap_sync() -> ! {
 unsafe extern "C" fn trap_sync_from_el0() -> ! {
     naked_asm!(
         "
+        mov x19, lr
         bl {handle_svc}
         mov sp, x0
+        mov lr, x19
+        ret
         ",
         handle_svc = sym handle_svc,
     );

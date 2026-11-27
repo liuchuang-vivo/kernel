@@ -494,6 +494,11 @@ impl Context {
         }
         self
     }
+
+    pub(crate) fn replace_current_user_image(&mut self, _entry: usize, _stack: usize) {
+        // RISC-V currently has no user-mode execution support.
+        unimplemented!("user image replacement is not supported on RISC-V")
+    }
 }
 
 pub(crate) extern "C" fn bootstrap() {

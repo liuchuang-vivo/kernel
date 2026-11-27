@@ -264,6 +264,13 @@ pub struct Context {
     pub vpr: usize,
 }
 
+impl Context {
+    pub(crate) fn replace_current_user_image(&mut self, _entry: usize, _stack: usize) {
+        // Cortex-M exception frames use the process stack rather than SP_EL0.
+        unimplemented!("user image replacement is not supported on ARM")
+    }
+}
+
 #[cfg(not(target_abi = "eabihf"))]
 #[repr(C, align(8))]
 #[derive(Default)]
