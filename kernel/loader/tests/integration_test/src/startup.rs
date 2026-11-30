@@ -187,6 +187,7 @@ fn run_storage_with(
     // native code and initial-stack storage survive every member cleanup.
     let mut application = unsafe { storage.into_application() }.unwrap();
     let thread = application.thread().clone();
+    #[cfg(enable_process)]
     assert!(thread.process().is_none());
     let Cleanup::Deferred(cleanup) = thread.lock().take_cleanup().unwrap() else {
         panic!("startup image must use deferred cleanup");

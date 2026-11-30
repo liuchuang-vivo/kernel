@@ -152,7 +152,7 @@ extern "C" fn init() {
     // `boot::init`, so no `loader_test_exec` exclusion is needed here — and
     // that cfg is not set on the `blueos` rlib anyway (cfgs are per-crate), so
     // such a gate would be a no-op.
-    #[cfg(all(paging, target_board = "qemu_virt64_aarch64", not(test)))]
+    #[cfg(all(user_mode, target_board = "qemu_virt64_aarch64", not(test)))]
     init_user_app();
 
     arch::start_schedule(scheduler::schedule);
@@ -216,7 +216,7 @@ pub(crate) fn run_init_array() {
 /// the spawn chain with the fewest moving parts; the eventual end state is to
 /// read the image from `/fat/exec_app.elf` via the VFS, at which point this
 /// static and its `rustenv`/`inputs` wiring are removed.
-#[cfg(all(paging, target_board = "qemu_virt64_aarch64", not(test)))]
+#[cfg(all(user_mode, target_board = "qemu_virt64_aarch64", not(test)))]
 static EXEC_APP_ELF: &[u8] = include_bytes!(env!("EXEC_APP_ELF_PATH"));
 
 /// Spawn the first user-mode process end to end.
@@ -232,7 +232,7 @@ static EXEC_APP_ELF: &[u8] = include_bytes!(env!("EXEC_APP_ELF_PATH"));
 /// Every failure is logged and skipped (no panic): a missing image or a stack
 /// shortage must not abort the kernel bring-up that already started the
 /// scheduler-bound kernel threads in [`init_apps`].
-#[cfg(all(paging, target_board = "qemu_virt64_aarch64", not(test)))]
+#[cfg(all(user_mode, target_board = "qemu_virt64_aarch64", not(test)))]
 #[inline(never)]
 fn init_user_app() {
     use crate::{
@@ -347,6 +347,7 @@ fn init_user_app() {
 
 #[inline(never)]
 fn init_apps() {
+    #[cfg(enable_process)]
     let root = crate::process::ProcessManager::get().root_process();
 
     unsafe {
@@ -357,18 +358,20 @@ fn init_apps() {
                     .expect("Invalid main thread stack size");
             let node = thread::Builder::new(thread::Entry::C(*app))
                 .set_stack(stack)
-                .start();
-            let proc = crate::process::ProcessManager::get()
-                .create_process(alloc::sync::Arc::downgrade(root))
-                .unwrap_or_else(|e| {
-                    panic!("failed to create app process. app addr: {:p}: {}", app, e)
-                });
-            if !proc.add_thread(node) {
-                log::warn!(
-                    "app thread already linked to a process. app addr: {:p}",
-                    app
+                .build();
+            #[cfg(enable_process)]
+            {
+                let proc = crate::process::ProcessManager::get()
+                    .create_process(alloc::sync::Arc::downgrade(root))
+                    .unwrap_or_else(|e| {
+                        panic!("failed to create app process. app addr: {:p}: {}", app, e)
+                    });
+                assert!(
+                    proc.add_thread(node.clone()),
+                    "fresh app thread already linked"
                 );
             }
+            assert_eq!(scheduler::queue_ready_thread(thread::IDLE, node), Ok(()));
             app = app.offset(1);
         }
     }

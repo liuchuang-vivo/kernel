@@ -131,6 +131,7 @@ mod test_elf_loader {
         let stack = blueos::thread::Stack::from_size(16 << 10).expect("loader test stack");
         let mut t =
             blueos::thread::Builder::new(blueos::thread::Entry::Closure(Box::new(move || {
+                #[cfg(enable_process)]
                 assert!(blueos::process::current_process().is_none());
                 work();
                 loaded_w.store(true, Ordering::Release);
@@ -139,6 +140,7 @@ mod test_elf_loader {
             })))
             .set_stack(stack)
             .build();
+        #[cfg(enable_process)]
         assert!(t.process().is_none());
         // This hook runs after the entry closure and its captures are dropped.
         t.lock()
