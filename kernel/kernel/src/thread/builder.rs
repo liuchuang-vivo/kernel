@@ -122,6 +122,7 @@ impl Builder {
     /// address space must be wired onto the thread (via `set_aspace`) before
     /// the thread is first scheduled, so the switch path can activate it.
     #[inline]
+    #[cfg(user_mode)]
     pub fn user(pc: usize, sp: usize) -> Self {
         Self::new(Entry::User { pc, sp })
     }
@@ -142,10 +143,10 @@ impl Builder {
         // `Entry` is not `Copy`/`Clone`, so determine the kind by borrowing
         // before the entry is moved into `init`. User threads get their own
         // kind so the switch path knows to activate an address space.
-        let kind = if matches!(self.entry, Entry::User { .. }) {
-            ThreadKind::User
-        } else {
-            ThreadKind::Normal
+        let kind = match self.entry {
+            #[cfg(user_mode)]
+            Entry::User { .. } => ThreadKind::User,
+            _ => ThreadKind::Normal,
         };
         let thread = ThreadNode::new(Thread::new(kind));
         let mut w = thread.lock();

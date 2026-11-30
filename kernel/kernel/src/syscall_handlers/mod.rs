@@ -418,6 +418,7 @@ create_thread(spawn_args_ptr: *const SpawnArgs) -> c_long {
     }
     // Process association is optional for direct RTOS applications. When one
     // exists, inherit its fd table before publishing the runnable thread.
+    #[cfg(enable_process)]
     if let Some(process) = crate::process::current_process()
         && !process.add_thread(t.clone())
     {

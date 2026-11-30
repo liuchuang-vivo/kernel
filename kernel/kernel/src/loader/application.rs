@@ -16,8 +16,9 @@
 //! The live-thread registry owns groups; retirement callbacks hold weak handles.
 //! Group ownership therefore survives a dropped observer without an Arc cycle.
 
+#[cfg(enable_process)]
+use crate::process::Process;
 use crate::{
-    process::Process,
     scheduler,
     sync::SpinLock,
     thread::{self, DeferredCleanup, GlobalQueueVisitor, Thread, ThreadNode},
@@ -102,10 +103,15 @@ impl Application {
 
     /// Schedule once, optionally associating the main thread with an existing
     /// Process. No Process is needed for a direct RTOS application.
-    pub fn start(&mut self, process: Option<&Arc<Process>>) -> Result<(), ApplicationError> {
+    pub fn start(
+        &mut self,
+        #[cfg(enable_process)] process: Option<&Arc<Process>>,
+        #[cfg(not(enable_process))] _process: Option<core::convert::Infallible>,
+    ) -> Result<(), ApplicationError> {
         if self.state() != ApplicationState::Prepared || self.thread.state() != thread::IDLE {
             return Err(ApplicationError::AlreadyStarted);
         }
+        #[cfg(enable_process)]
         if let Some(process) = process
             && !process.add_thread(self.thread.clone())
         {
@@ -114,6 +120,7 @@ impl Application {
         }
         self.group.state.irqsave_lock().phase = ApplicationState::Running;
         if scheduler::queue_ready_thread(thread::IDLE, self.thread.clone()).is_err() {
+            #[cfg(enable_process)]
             if let Some(process) = process {
                 process.remove_thread(&mut self.thread);
             }
@@ -312,9 +319,10 @@ pub(crate) fn for_thread(id: usize) -> Option<Arc<Group>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(enable_process)]
+    use crate::process::ProcessManager;
     use crate::{
         arch,
-        process::ProcessManager,
         thread::{Builder, Entry},
     };
     use blueos_test_macro::test;
@@ -436,6 +444,7 @@ mod tests {
         assert!(observed.dropped.load(Ordering::Acquire));
     }
 
+    #[cfg(enable_process)]
     #[test]
     fn application_can_use_an_existing_process() {
         let manager = ProcessManager::get();
@@ -452,6 +461,7 @@ mod tests {
         assert!(manager.process_table().get(process.pid()).is_none());
     }
 
+    #[cfg(enable_process)]
     #[test]
     fn application_rejects_dead_process_without_leaking_thread() {
         let manager = ProcessManager::get();
