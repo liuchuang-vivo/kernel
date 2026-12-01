@@ -21,7 +21,6 @@ use crate::{
     config,
     config::DEFAULT_STACK_SIZE,
     debug,
-    process::Process,
     scheduler,
     support::{Region, RegionalObjectBuilder, Storage},
     sync::{
@@ -31,11 +30,18 @@ use crate::{
     thread::builder::GlobalQueue,
     time::Tick,
     types::{
-        impl_simple_intrusive_adapter, Arc, ArcCas, ArcList, ArcListIterator, AtomicUint,
-        GenericList, IlistHead, ThreadPriority, Uint, UniqueListHead,
+        impl_simple_intrusive_adapter, Arc, ArcCas, AtomicUint, IlistHead, ThreadPriority, Uint,
+        UniqueListHead,
     },
 };
-use alloc::{boxed::Box, sync::Weak};
+#[cfg(enable_process)]
+use crate::{
+    process::Process,
+    types::{ArcList, GenericList},
+};
+use alloc::boxed::Box;
+#[cfg(enable_process)]
+use alloc::sync::Weak;
 use core::{
     alloc::Layout,
     cell::Cell,
@@ -45,6 +51,9 @@ use core::{
 
 mod builder;
 pub use builder::*;
+mod deferred;
+pub(crate) use deferred::post as post_deferred_cleanup;
+pub use deferred::{CleanupError, DeferredCleanup};
 
 pub type ThreadNode = Arc<Thread>;
 
@@ -55,12 +64,26 @@ pub enum Entry {
         *mut core::ffi::c_void,
     ),
     Closure(Box<dyn FnOnce()>),
+    /// First entry of a user thread: resume at `pc` in EL0/U with `sp` as the
+    /// user stack pointer. The owning process's address space is activated by
+    /// the scheduler switch path; the forged `arch::Context` carries the
+    /// privilege level. No kernel-side run wrapper is used.
+    #[cfg(user_mode)]
+    User { pc: usize, sp: usize },
 }
 
 impl core::fmt::Debug for Entry {
     fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
         Ok(())
     }
+}
+
+/// Select whether retirement executes a callback inline or posts it to a worker.
+#[derive(Debug)]
+#[must_use = "retain the callback until retirement or explicitly execute it"]
+pub enum Cleanup {
+    Inline(Entry),
+    Deferred(DeferredCleanup),
 }
 
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
@@ -71,20 +94,31 @@ pub enum ThreadKind {
     Normal,
     #[cfg(soft_timer)]
     SoftTimer,
+    /// Runs in its owning process's address space at user privilege (EL0/U).
+    /// The switch path activates the address space and the forged context
+    /// returns to user mode via the shared trap-return path.
+    #[cfg(user_mode)]
+    User,
 }
 
 #[derive(Debug)]
-pub struct Stack(Storage);
+#[must_use = "retain the stack until its execution and payload accesses finish"]
+pub struct Stack {
+    storage: Storage,
+    usable_len: usize,
+}
 
 impl Stack {
+    /// End of the execution stack. Reserved startup data may follow it in
+    /// the same allocation and remains owned by this stack.
     #[inline]
     pub fn top(&self) -> *mut u8 {
-        unsafe { self.0.base().add(self.size()) }
+        unsafe { self.storage.base().add(self.size()) }
     }
 
     #[inline]
     pub fn base(&self) -> *mut u8 {
-        self.0.base()
+        self.storage.base()
     }
 
     #[inline]
@@ -98,11 +132,17 @@ impl Stack {
         if storage.base().is_null() {
             return None;
         }
-        Some(Self(storage))
+        Some(Self {
+            storage,
+            usable_len: size,
+        })
     }
 
     pub const fn new() -> Self {
-        Self(Storage::new())
+        Self {
+            storage: Storage::new(),
+            usable_len: 0,
+        }
     }
 
     #[inline]
@@ -117,22 +157,42 @@ impl Stack {
         if !(base as usize).is_multiple_of(ALIGN) {
             return None;
         }
-        Some(Self(unsafe { Storage::from_raw(base, size) }))
+        Some(Self {
+            storage: unsafe { Storage::from_raw(base, size) },
+            usable_len: size,
+        })
     }
 
+    /// Execution-stack length, excluding any reserved startup payload.
     pub fn size(&self) -> usize {
-        self.0.size()
+        self.usable_len
+    }
+
+    /// Reserve a payload above the execution stack, retaining the original
+    /// allocation and deallocation layout. Thread::init uses the reduced top,
+    /// so its context and bootstrap frames cannot overwrite the payload.
+    pub(crate) fn reserve_top(&mut self, bytes: usize) -> Option<*mut u8> {
+        let len = self.usable_len.checked_sub(bytes)?;
+        if len < core::mem::size_of::<Context>() + core::mem::align_of::<Context>()
+            || !(self.base().addr() + len).is_multiple_of(core::mem::align_of::<Context>())
+        {
+            return None;
+        }
+        self.usable_len = len;
+        Some(self.top())
     }
 }
 
 impl_simple_intrusive_adapter!(OffsetOfSchedNode, Thread, sched_node);
 impl_simple_intrusive_adapter!(OffsetOfGlobal, Thread, global);
 impl_simple_intrusive_adapter!(OffsetOfLock, Thread, lock);
+#[cfg(enable_process)]
 impl_simple_intrusive_adapter!(OffsetOfProcessNode, Thread, process_node);
 
 // Intrusive list of the threads owned by a process.
+#[cfg(enable_process)]
 pub(crate) type ThreadList = ArcList<Thread, OffsetOfProcessNode>;
-pub(crate) type ThreadListIterator<'a> = ArcListIterator<'a, Thread, OffsetOfProcessNode>;
+#[cfg(enable_process)]
 pub(crate) type ThreadListNode = <ThreadList as GenericList>::Node;
 
 // When a thread is created or is removed from the RQ.
@@ -204,7 +264,7 @@ pub struct Thread {
     global: GlobalQueueListHead,
     sched_node: IlistHead<Thread, OffsetOfSchedNode>,
     // Cleanup function will be invoked when retiring.
-    cleanup: Option<Entry>,
+    cleanup: Option<Cleanup>,
     kind: ThreadKind,
     // Thread owns Stack::Alloc. It calls dealloc when dropping its self.
     stack: Stack,
@@ -253,9 +313,11 @@ pub struct Thread {
     // A weak reference to the process this thread belongs to. Kernel/system
     // threads that are not owned by any process carry a dangling `Weak`
     // (constructed via `Weak::new()`, whose `upgrade()` returns `None`).
+    #[cfg(enable_process)]
     process: Weak<Process>,
     // Intrusive node linking this thread into its owning process's thread
     // list. Protected by the process's `threads` spinlock.
+    #[cfg(enable_process)]
     process_node: ThreadListNode,
     // Error code injected by a sync object's reset()/delete() so a blocked
     // waiter bails out instead of touching freed memory. 0 = normal wake.
@@ -390,6 +452,8 @@ impl Thread {
             ThreadKind::Normal => "normal",
             #[cfg(soft_timer)]
             ThreadKind::SoftTimer => "soft_timer",
+            #[cfg(user_mode)]
+            ThreadKind::User => "user",
         }
     }
 
@@ -430,13 +494,20 @@ impl Thread {
     }
 
     #[inline]
-    pub fn take_cleanup(&mut self) -> Option<Entry> {
+    pub fn take_cleanup(&mut self) -> Option<Cleanup> {
         self.cleanup.take()
     }
 
     #[inline]
     pub fn set_cleanup(&mut self, cleanup: Entry) {
-        self.cleanup = Some(cleanup);
+        self.cleanup = Some(Cleanup::Inline(cleanup));
+    }
+
+    /// Install a prepared callback for ordinary worker execution at retirement.
+    /// Prepare it with DeferredCleanup::new outside this thread's lock. The
+    /// worker does not inherit this thread's Process or fd table.
+    pub fn set_deferred_cleanup(&mut self, cleanup: DeferredCleanup) {
+        self.cleanup = Some(Cleanup::Deferred(cleanup));
     }
 
     #[inline]
@@ -467,12 +538,14 @@ impl Thread {
         self.pending_on_mutex.swap(mu, Ordering::Release)
     }
 
+    #[cfg(enable_process)]
     pub fn process(&self) -> Option<alloc::sync::Arc<Process>> {
         self.process.upgrade()
     }
 
     /// Set the owning process. Called by `Process::add_thread`/
     /// `Process::remove_thread` while holding the thread's spinlock.
+    #[cfg(enable_process)]
     pub fn set_process(&mut self, process: Weak<Process>) {
         self.process = process;
     }
@@ -500,7 +573,9 @@ impl Thread {
             pending_on_mutex: ArcCas::new(None),
             acquired_mutexes: SpinLock::new(MutexList::new()),
             signal_context: None,
+            #[cfg(enable_process)]
             process: Weak::new(),
+            #[cfg(enable_process)]
             process_node: ThreadListNode::new(),
             wait_error: AtomicI32::new(0),
             #[cfg(round_robin)]
@@ -636,7 +711,7 @@ impl Thread {
     }
 
     /// High address
-    /// ------------------------------ <--- stack.top() == allocated buffer end
+    /// ------------------------------ <--- stack.top() (below any reserved payload)
     /// | optional align gap (0..A)  |
     /// ------------------------------
     /// | Context for current thread |
@@ -666,26 +741,41 @@ impl Thread {
         let mut builder = RegionalObjectBuilder::new(region);
         let ctx = unsafe { builder.zeroed_after_start::<arch::Context>().unwrap() };
 
-        ctx.init();
         // TODO: We should provide the thread a more rusty environment
         // to run the function safely.
         match entry {
-            Entry::C(f) => ctx
-                .set_return_address(run_simple_c as *const () as usize)
-                .set_arg(0, unsafe { f as usize }),
+            #[cfg(user_mode)]
+            Entry::User { pc, sp } => {
+                // Forge a first-entry user context: spsr=EL0t, elr=pc,
+                // sp_el0=sp. The shared trap-return path (`eret`) drops to
+                // EL0 at `pc`; no kernel run wrapper is used. The pc/sp live
+                // only in this forged `arch::Context` frame on the kernel
+                // stack — they are the authority the switch path and trap
+                // return read (`saved_sp` as *mut Context), so the thread need
+                // not carry a separate copy.
+                ctx.init_user(pc, sp);
+            }
+            Entry::C(f) => {
+                ctx.init();
+                ctx.set_return_address(run_simple_c as *const () as usize)
+                    .set_arg(0, unsafe { f as usize });
+            }
             Entry::Closure(boxed) => {
+                ctx.init();
                 // FIXME: We need to make a new box to contain Box<dyn
                 // FnOnce() + Send + 'static>, since *mut (dyn
                 // FnOnce() + Send + 'static) is 64 bits in 32-bit
                 // platform, aka, it's a fat pointer.
                 let raw = Box::into_raw(Box::new(boxed));
                 ctx.set_return_address(run_closure as *const () as usize)
-                    .set_arg(0, raw as *mut Box<dyn FnOnce()> as usize)
+                    .set_arg(0, raw as *mut Box<dyn FnOnce()> as usize);
             }
-            Entry::Posix(f, arg) => ctx
-                .set_return_address(run_posix as *const () as usize)
-                .set_arg(0, unsafe { f as usize })
-                .set_arg(1, unsafe { arg as usize }),
+            Entry::Posix(f, arg) => {
+                ctx.init();
+                ctx.set_return_address(run_posix as *const () as usize)
+                    .set_arg(0, unsafe { f as usize })
+                    .set_arg(1, unsafe { arg as usize });
+            }
         };
         // Set saved_sp ONLY AFTER ctx is fully initialized (mepc, gp, args).
         // Otherwise, on SMP another hart's spin_until_ready_to_run() could
@@ -938,6 +1028,7 @@ impl Drop for Thread {
         // The thread must have been detached from its owning process's
         // thread list before it is dropped; otherwise the process would
         // still hold a dangling strong reference to this thread.
+        #[cfg(enable_process)]
         debug_assert!(self.process_node.is_detached());
     }
 }
