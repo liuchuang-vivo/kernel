@@ -35,6 +35,22 @@ bitflags! {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Access {
+    pub read: bool,
+    pub write: bool,
+    pub exec: bool,
+}
+
+impl Access {
+    /// Search a directory: needed to look a name up inside it.
+    pub const EXEC: Self = Self {
+        read: false,
+        write: false,
+        exec: true,
+    };
+}
+
 // UID and GID are not supported yet
 impl InodeMode {
     pub fn is_readable(&self) -> bool {
@@ -47,6 +63,12 @@ impl InodeMode {
 
     pub fn is_executable(&self) -> bool {
         self.contains(Self::S_IXUSR)
+    }
+
+    pub fn permits(&self, want: Access) -> bool {
+        (!want.read || self.is_readable())
+            && (!want.write || self.is_writable())
+            && (!want.exec || self.is_executable())
     }
 }
 

@@ -17,6 +17,7 @@
 use crate::{
     error::{code, Error},
     vfs::{
+        dcache::Dcache,
         file::{FileOps, OpenFlags},
         path,
     },
@@ -131,6 +132,11 @@ impl FdManager {
                 None
             }
         }
+    }
+
+    /// Get the dcache entry backing a descriptor, when it has one.
+    pub fn get_dcache(&self, fd: c_int) -> Option<Arc<Dcache>> {
+        self.get_file_ops(fd)?.dcache()
     }
 
     /// Check if file descriptor is valid

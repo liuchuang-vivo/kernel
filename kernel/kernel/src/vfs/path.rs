@@ -122,8 +122,17 @@ impl<'a> FilePath<'a> {
 const MAX_SYMLINK_DEPTH: usize = 8;
 
 /// Resolve `path` to a dcache entry, following symbolic links.
-pub fn lookup_path(path: &str) -> Option<Arc<Dcache>> {
-    lookup_path_follow(path, true).ok()
+///
+/// A relative `path` is resolved against `dir` when given, else against the
+/// owning process's cwd. An absolute `path` always starts at the process
+/// root and ignores `dir`.
+pub fn resolve_path(dir: Option<&Arc<Dcache>>, path: &str) -> Result<Arc<Dcache>, Error> {
+    resolve_path_follow(dir, path, true)
+}
+
+/// [`resolve_path`] without the failure reason.
+pub fn lookup_path(dir: Option<&Arc<Dcache>>, path: &str) -> Option<Arc<Dcache>> {
+    resolve_path(dir, path).ok()
 }
 
 /// Resolve `path` to a dcache entry.
@@ -133,10 +142,24 @@ pub fn lookup_path(path: &str) -> Option<Arc<Dcache>> {
 /// symbolic link is returned as-is. Fails with `ELOOP` when the link chain
 /// exceeds `MAX_SYMLINK_DEPTH`.
 pub fn lookup_path_follow(path: &str, follow: bool) -> Result<Arc<Dcache>, Error> {
+    resolve_path_follow(None, path, follow)
+}
+
+fn resolve_path_follow(
+    dir: Option<&Arc<Dcache>>,
+    path: &str,
+    follow: bool,
+) -> Result<Arc<Dcache>, Error> {
     let root = get_root_for_current();
     match FilePath::new(path) {
         FilePath::Absolute(path) => lookup_in_dir(&root, root.clone(), path, follow),
-        FilePath::Relative(path) => lookup_in_dir(&root, get_working_dir(), path, follow),
+        FilePath::Relative(path) => {
+            let dir = match dir {
+                Some(dir) => dir.clone(),
+                None => get_working_dir(),
+            };
+            lookup_in_dir(&root, dir, path, follow)
+        }
     }
 }
 
