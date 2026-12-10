@@ -13,5 +13,7 @@
 // limitations under the License.
 
 pub(super) mod sys_brk;
+pub(super) mod sys_faccessat;
+pub(super) mod sys_faccessat2;
 pub(super) mod sys_mmap;
 pub(super) mod sys_munmap;
