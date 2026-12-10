@@ -37,7 +37,7 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         // destination page before writing. The state lock keeps the backing
         // stable through the writes.
         self.ensure_stack_pages(plan.sp(), layout.top())?;
-        self.validate_stack_write(plan.sp(), plan.len())?;
+        self.prepare_stack_write(plan.sp(), plan.len())?;
         plan.write(|address, bytes| self.write_user_stack(address, bytes))
     }
 }
