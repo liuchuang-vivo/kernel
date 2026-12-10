@@ -118,14 +118,25 @@ impl<'a> FilePath<'a> {
     }
 }
 
-pub fn lookup_path(path: &str) -> Option<Arc<Dcache>> {
+pub fn resolve_path(dir: Option<&Arc<Dcache>>, path: &str) -> Result<Arc<Dcache>, Error> {
     match FilePath::new(path) {
         FilePath::Absolute(path) => {
             let root = get_root_for_current();
             lookup_in_dir(&root, path.trim_start_matches('/'), Some(&root))
         }
-        FilePath::Relative(path) => lookup_in_dir(&get_working_dir(), path, None),
+        FilePath::Relative(path) => {
+            let dir = match dir {
+                Some(dir) => dir.clone(),
+                None => get_working_dir(),
+            };
+            lookup_in_dir(&dir, path, None)
+        }
     }
+}
+
+/// [`resolve_path`] without the failure reason.
+pub fn lookup_path(dir: Option<&Arc<Dcache>>, path: &str) -> Option<Arc<Dcache>> {
+    resolve_path(dir, path).ok()
 }
 
 pub fn find_parent_and_name(path: &str) -> Option<(Arc<Dcache>, &str)> {
@@ -133,13 +144,13 @@ pub fn find_parent_and_name(path: &str) -> Option<(Arc<Dcache>, &str)> {
         FilePath::Relative(path) => {
             let (parent, name) = split_path(path)?;
             let dir = get_working_dir();
-            let parent = lookup_in_dir(&dir, parent, None)?;
+            let parent = lookup_in_dir(&dir, parent, None).ok()?;
             Some((parent, name))
         }
         FilePath::Absolute(path) => {
             let (parent, name) = split_path(path)?;
             let root = get_root_for_current();
-            let parent = lookup_in_dir(&root, parent.trim_start_matches('/'), Some(&root))?;
+            let parent = lookup_in_dir(&root, parent.trim_start_matches('/'), Some(&root)).ok()?;
             Some((parent, name))
         }
     }
@@ -149,7 +160,7 @@ pub fn open_path(path: &str, flags: i32, mode: mode_t) -> Result<File, Error> {
     // TODO: add support for symlink
     let open_flags = OpenFlags::from_bits_truncate(flags);
     let access_mode = AccessMode::from(flags);
-    let dcache = match lookup_path(path) {
+    let dcache = match lookup_path(None, path) {
         Some(dcache) => {
             if open_flags.contains(OpenFlags::O_NOFOLLOW)
                 && dcache.type_() == InodeFileType::SymLink
@@ -337,18 +348,18 @@ fn lookup_step(
     current: &Arc<Dcache>,
     name: &str,
     root_bound: Option<&Arc<Dcache>>,
-) -> Option<Arc<Dcache>> {
+) -> Result<Arc<Dcache>, Error> {
     if name == ".." && root_bound.is_some_and(|root| Arc::ptr_eq(current, root)) {
-        return Some(current.clone());
+        return Ok(current.clone());
     }
-    current.lookup(name).ok()
+    current.lookup(name)
 }
 
 fn lookup_in_dir(
     dir: &Arc<Dcache>,
     path: &str,
     root_bound: Option<&Arc<Dcache>>,
-) -> Option<Arc<Dcache>> {
+) -> Result<Arc<Dcache>, Error> {
     // TODO: add support for symlink
     let mut current = dir.clone();
     let mut cur_path = path;
@@ -363,7 +374,7 @@ fn lookup_in_dir(
                     cur_path = next_path;
                 } else {
                     // not a directory
-                    return None;
+                    return Err(code::ENOTDIR);
                 }
             }
             None => {
@@ -374,7 +385,7 @@ fn lookup_in_dir(
         };
     }
 
-    Some(current)
+    Ok(current)
 }
 
 #[cfg(test)]

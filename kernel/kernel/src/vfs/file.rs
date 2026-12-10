@@ -184,6 +184,10 @@ pub trait FileOps: Send + Sync + Any {
     fn stat(&self) -> FileAttr;
     fn flags(&self) -> OpenFlags;
     fn set_flags(&self, flags: OpenFlags);
+
+    fn dcache(&self) -> Option<Arc<Dcache>> {
+        None
+    }
 }
 
 // system file handler
@@ -397,6 +401,10 @@ impl FileOps for File {
 
     fn set_flags(&self, flags: OpenFlags) {
         self.set_open_flags(flags);
+    }
+
+    fn dcache(&self) -> Option<Arc<Dcache>> {
+        Some(self.dcache.clone())
     }
 }
 

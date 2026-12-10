@@ -18,7 +18,7 @@ use crate::{
     vfs::{
         fs::{FileSystem, FileSystemInfo},
         inode::InodeOps,
-        inode_mode::{InodeFileType, InodeMode},
+        inode_mode::{Access, InodeFileType, InodeMode},
         mount::get_mount_manager,
         utils::NAME_MAX,
     },
@@ -141,8 +141,8 @@ impl Dcache {
             return Err(code::ENOTDIR);
         }
 
-        if !self.inode.mode().contains(InodeMode::S_IXUSR) {
-            return Err(code::ENOTDIR);
+        if !self.inode.mode().permits(Access::EXEC) {
+            return Err(code::EACCES);
         }
 
         let this = self.this.upgrade().unwrap();

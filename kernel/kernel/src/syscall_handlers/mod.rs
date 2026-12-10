@@ -99,6 +99,14 @@ mod vfs_syscalls {
     pub fn getdents(_fd: c_int, _buf: *mut u8, _size: usize) -> isize {
         -libc::ENOTSUP as isize
     }
+    pub fn faccessat(
+        _dirfd: c_int,
+        _path: *const c_char,
+        _mode: c_int,
+        _flags: c_int,
+    ) -> c_int {
+        -libc::ENOTSUP
+    }
     pub fn chdir(_path: *const c_char) -> i32 {
         -libc::ENOTSUP
     }
@@ -1275,6 +1283,8 @@ syscall_table! {
     (Mmap, sys_mmap),
     (Brk, sys_brk),
     (Munmap, sys_munmap),
+    (Faccessat, sys_faccessat),
+    (Faccessat2, sys_faccessat2),
 }
 
 #[cfg(not(enable_syscall))]

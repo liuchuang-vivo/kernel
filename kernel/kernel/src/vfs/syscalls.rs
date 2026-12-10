@@ -46,13 +46,19 @@ macro_rules! current_fd {
         #[cfg(enable_process)]
         let table = owner.fd_manager();
         #[cfg(not(enable_process))]
-        let Some(table) = $crate::vfs::fd_manager::SHARED_FDS.get() else {
-            return $err;
+        let table = match $crate::vfs::fd_manager::SHARED_FDS.get() {
+            Some(table) => table,
+            None => return $err,
         };
         let $guard = table.irqsave_lock();
     };
 }
 pub(crate) use current_fd;
+
+fn fd_to_dcache(fd: c_int) -> Option<Arc<Dcache>> {
+    current_fd!(fd_manager, err: None);
+    fd_manager.get_dcache(fd)
+}
 
 pub fn mount(
     device_name: *const c_char,
@@ -84,7 +90,7 @@ pub fn mount(
         }
     };
 
-    let Some(dir) = path::lookup_path(target) else {
+    let Some(dir) = path::lookup_path(None, target) else {
         warn!("[mount] Invalid target path: {}", target);
         return -libc::EINVAL;
     };
@@ -132,7 +138,7 @@ pub fn umount(path: *const c_char) -> c_int {
         Err(_) => return -libc::EINVAL,
     };
 
-    let Some(dir) = path::lookup_path(target) else {
+    let Some(dir) = path::lookup_path(None, target) else {
         warn!("[unmount] Invalid target path: {}", target);
         return -libc::EINVAL;
     };
@@ -303,7 +309,7 @@ pub fn truncate(path: *const c_char, length: libc::off_t) -> c_int {
     };
     debug!("truncate: path = {}, length = {}", file_path, length);
 
-    let file = match path::lookup_path(file_path) {
+    let file = match path::lookup_path(None, file_path) {
         Some(entry) => entry,
         None => return -libc::EINVAL,
     };
@@ -437,7 +443,7 @@ pub fn link(old_path: *const c_char, new_path: *const c_char) -> c_int {
         return -libc::ENOENT;
     }
 
-    let old_dentry = match path::lookup_path(old_path) {
+    let old_dentry = match path::lookup_path(None, old_path) {
         Some(dentry) => dentry,
         None => return -libc::ENOENT,
     };
@@ -588,6 +594,53 @@ pub fn getdents(fd: i32, buf: *mut u8, buf_len: usize) -> c_int {
     }
 }
 
+const AT_FDCWD: c_int = -100;
+
+pub(crate) fn resolve_dirfd(dirfd: c_int) -> Result<Arc<Dcache>, c_int> {
+    if dirfd == AT_FDCWD {
+        return Ok(path::get_working_dir());
+    }
+    let dcache = fd_to_dcache(dirfd).ok_or(-libc::EBADF)?;
+    if dcache.type_() != InodeFileType::Directory {
+        return Err(-libc::ENOTDIR);
+    }
+    Ok(dcache)
+}
+
+const X_OK: c_int = 1;
+const W_OK: c_int = 2;
+const R_OK: c_int = 4;
+
+fn inode_permits(inode_mode: InodeMode, access: c_int) -> bool {
+    (access & R_OK == 0 || inode_mode.is_readable())
+        && (access & W_OK == 0 || inode_mode.is_writable())
+        && (access & X_OK == 0 || inode_mode.is_executable())
+}
+
+pub fn faccessat(dirfd: c_int, path: *const c_char, mode: c_int, _flags: c_int) -> c_int {
+    // TODO: reject unsupported `flags` (`AT_SYMLINK_NOFOLLOW`, `AT_EACCESS`,
+    // `AT_EMPTY_PATH`).
+    if path.is_null() || mode & !(R_OK | W_OK | X_OK) != 0 {
+        return -libc::EINVAL;
+    }
+
+    let path_str = match unsafe { CStr::from_ptr(path).to_str() } {
+        Ok(s) => s,
+        Err(_) => return -libc::EINVAL,
+    };
+
+    let dir = match resolve_dirfd(dirfd) {
+        Ok(dir) => dir,
+        Err(errno) => return errno,
+    };
+
+    match path::lookup_path(Some(&dir), path_str) {
+        Some(dcache) if inode_permits(dcache.mode(), mode) => 0,
+        Some(_) => -libc::EACCES,
+        None => -libc::ENOENT,
+    }
+}
+
 #[repr(C)]
 pub struct Timespec {
     pub tv_sec: libc::time_t,
@@ -666,7 +719,7 @@ pub fn stat(path: *const c_char, buf: *mut Stat) -> c_int {
         Err(_) => return -libc::EINVAL,
     };
 
-    let dir_entry = match path::lookup_path(path_str) {
+    let dir_entry = match path::lookup_path(None, path_str) {
         Some(entry) => entry,
         None => return -libc::EINVAL,
     };
@@ -747,7 +800,7 @@ pub fn statfs(path: *const c_char, buf: *mut Statfs) -> c_int {
         Err(_) => return -libc::EINVAL,
     };
 
-    let dir_entry = match path::lookup_path(path_str) {
+    let dir_entry = match path::lookup_path(None, path_str) {
         Some(entry) => entry,
         None => return -libc::EINVAL,
     };
@@ -767,20 +820,11 @@ pub fn statfs(path: *const c_char, buf: *mut Statfs) -> c_int {
 pub fn fstatfs(fd: i32, buf: *mut Statfs) -> c_int {
     debug!("fstat: fd = {}", fd);
 
-    let file_ops = {
-        current_fd!(fd_manager, err: -libc::EBADF);
-        match fd_manager.get_file_ops(fd) {
-            Some(ops) => ops,
-            None => return -libc::EBADF,
-        }
-    };
-    let file = match file_ops.downcast_ref::<File>() {
-        Some(file) => file,
-        None => return -libc::EBADF,
+    let Some(dcache) = fd_to_dcache(fd) else {
+        return -libc::EBADF;
     };
 
-    let fs_info = file.fs_info();
-    let statvfs = Statfs::from(fs_info);
+    let statvfs = Statfs::from(dcache.fs_info());
     unsafe {
         copy_nonoverlapping(&statvfs, buf, 1);
     }
@@ -797,7 +841,7 @@ pub fn chdir(path: *const c_char) -> c_int {
         Err(_) => return -libc::EINVAL,
     };
 
-    let dir_entry = match path::lookup_path(path_str) {
+    let dir_entry = match path::lookup_path(None, path_str) {
         Some(entry) => entry,
         None => return -libc::EINVAL,
     };
@@ -1262,7 +1306,7 @@ mod tests {
         assert!(Arc::ptr_eq(&child.root(), &owner_root));
 
         // Updating the child's anchors leaves the owning process untouched.
-        let dev = path::lookup_path("/dev").expect("/dev must be mounted");
+        let dev = path::lookup_path(None, "/dev").expect("/dev must be mounted");
         child.set_cwd(dev.clone());
         child.set_root(dev.clone());
         assert!(Arc::ptr_eq(&child.cwd(), &dev));
@@ -1286,7 +1330,7 @@ mod tests {
         let saved_cwd = owner.cwd();
         let saved_root = owner.root();
 
-        let dev = path::lookup_path("/dev").expect("/dev must be mounted");
+        let dev = path::lookup_path(None, "/dev").expect("/dev must be mounted");
 
         // chdir/getcwd round trip through the owning process's anchors.
         assert_eq!(chdir(c"/dev".as_ptr() as *const c_char), 0);
@@ -1298,7 +1342,7 @@ mod tests {
         // With the process root at /dev, ".." stays at the root and getcwd
         // reports the cwd relative to it ("/" since cwd == root).
         owner.set_root(dev.clone());
-        let up = path::lookup_path("/..").expect("/.. must resolve");
+        let up = path::lookup_path(None, "/..").expect("/.. must resolve");
         assert!(Arc::ptr_eq(&up, &dev));
         let len = getcwd(buf.as_mut_ptr() as *mut c_char, buf.len());
         assert_eq!(len, 1);
