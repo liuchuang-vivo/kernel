@@ -162,6 +162,22 @@ fn spawn_user_elf<R: blueos_loader::ElfReader>(
         return false;
     }
     let interpreter_base = loaded.interpreter_base();
+    // Start the heap above both retained mappings (executable and, when
+    // present, its interpreter). Only a fully successful spawn may claim the
+    // break: `initialize_brk` rejects a second call, and a failed attempt is
+    // retried with the next candidate on this same address space. A failure
+    // here only disables `brk`, so the process still starts.
+    if let Some(image_end) = loaded.image_end().and_then(|end| usize::try_from(end.get()).ok()) {
+        if let Err(err) = aspace.initialize_brk(image_end) {
+            log::warn!(
+                "init_user_app: could not initialize process break at {:#x}: {}",
+                image_end,
+                err
+            );
+        }
+    } else {
+        log::warn!("init_user_app: image end does not fit the user address space");
+    }
     // Keep the startup mappings live until address-space ownership is available.
     core::mem::forget(loaded);
     log::info!(

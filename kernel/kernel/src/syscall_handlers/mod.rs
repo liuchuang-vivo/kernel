@@ -810,6 +810,21 @@ fn execve_impl(
             }
         };
 
+        // Start the heap above both retained mappings (executable and, when
+        // present, its interpreter). `load_user_elf` already restored the
+        // previous TTBR0, so the remaining work is kernel-side only.
+        let image_end = loaded
+            .image_end()
+            .and_then(|end| usize::try_from(end.get()).ok());
+        let Some(image_end) = image_end else {
+            log::warn!("execve: image end does not fit the user address space");
+            return -(libc::ENOMEM as c_long);
+        };
+        if new_aspace.initialize_brk(image_end).is_err() {
+            log::warn!("execve: could not initialize process break at {:#x}", image_end);
+            return -(libc::ENOMEM as c_long);
+        }
+
         let pc = loaded.entry().get() as usize;
 
         // --- 4. Build the ELF startup stack frame (argc/argv/envp/auxv) ----

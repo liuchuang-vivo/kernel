@@ -12,9 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(all(enable_process, paging))]
 pub(super) mod sys_brk;
 pub(super) mod sys_faccessat;
 pub(super) mod sys_faccessat2;
+#[cfg(all(enable_process, paging))]
 pub(super) mod sys_mmap;
+#[cfg(all(enable_process, paging))]
 pub(super) mod sys_munmap;
 pub(super) mod sys_openat;
+
+#[cfg(not(all(enable_process, paging)))]
+pub(super) use unsupported::{self as sys_brk, self as sys_mmap, self as sys_munmap};
+
+#[cfg(not(all(enable_process, paging)))]
+pub(super) mod unsupported {
+    use crate::syscall_handlers::Context;
+
+    pub fn handle_context(_ctx: &Context) -> usize {
+        -(libc::ENOSYS as isize) as usize
+    }
+}

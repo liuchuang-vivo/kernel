@@ -108,4 +108,21 @@ impl<A: ImageMapping> LoadedExecutable<A> {
     pub const fn interpreter_base(&self) -> Option<TargetAddress> {
         self.interpreter_base
     }
+
+    /// One past the highest target address occupied by the retained mappings.
+    ///
+    /// An interpreted executable owns two mappings, so this is the end of
+    /// whichever of the two lies higher. Hosts that place a heap or any other
+    /// region after the image must start above both; `None` means an
+    /// allocation end does not fit the target address space.
+    pub fn image_end(&self) -> Option<TargetAddress> {
+        fn mapping_end<M: ImageMapping>(mapping: &M) -> Option<TargetAddress> {
+            mapping.base().checked_add(mapping.len()).ok()
+        }
+        let executable = mapping_end(&self._executable)?;
+        match &self._interpreter {
+            Some(interpreter) => Some(executable.max(mapping_end(interpreter)?)),
+            None => Some(executable),
+        }
+    }
 }
