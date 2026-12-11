@@ -99,12 +99,7 @@ mod vfs_syscalls {
     pub fn getdents(_fd: c_int, _buf: *mut u8, _size: usize) -> isize {
         -libc::ENOTSUP as isize
     }
-    pub fn faccessat(
-        _dirfd: c_int,
-        _path: *const c_char,
-        _mode: c_int,
-        _flags: c_int,
-    ) -> c_int {
+    pub fn faccessat(_dirfd: c_int, _path: *const c_char, _mode: c_int, _flags: c_int) -> c_int {
         -libc::ENOTSUP
     }
     pub fn chdir(_path: *const c_char) -> i32 {
@@ -307,9 +302,16 @@ macro_rules! syscall_table {
         pub(crate) fn dispatch_syscall(ctx: &Context) -> usize {
             use linux_syscalls::LinuxSysno;
             match ctx.nr {
-                $(val if val == LinuxSysno::$nr as usize =>
-                    return $crate::syscalls::$mod::handle_context(ctx) as usize,)*
-                _ => return usize::MAX,
+                $(val if val == LinuxSysno::$nr as usize => {
+                    let name = LinuxSysno::from_raw(ctx.nr).map_or("unknown", LinuxSysno::name);
+                    log::info!("Linux syscall {} {}", name, ctx.nr);
+                    return $crate::syscalls::$mod::handle_context(ctx) as usize;
+                })*
+                _ => {
+                    let name = LinuxSysno::from_raw(ctx.nr).map_or("unknown", LinuxSysno::name);
+                    log::info!("Unimplemented Linux syscall {} {}", name, ctx.nr);
+                    return usize::MAX;
+                }
             }
         }
     };
@@ -1253,6 +1255,7 @@ syscall_table! {
     (Munmap, sys_munmap),
     (Faccessat, sys_faccessat),
     (Faccessat2, sys_faccessat2),
+    (Openat, sys_openat),
 }
 
 #[cfg(not(enable_syscall))]

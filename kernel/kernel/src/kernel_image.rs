@@ -23,8 +23,38 @@ extern crate blueos;
 static ALLOCATOR: blueos::allocator::KernelAllocator = blueos::allocator::KernelAllocator;
 
 #[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
-    loop {
-        core::hint::spin_loop();
+fn oops(info: &core::panic::PanicInfo) -> ! {
+    //let _guard = DisableInterruptGuard::new();
+    #[cfg(not(use_defmt))]
+    {
+        semihosting::println!("{}", info);
+        semihosting::println!("Oops: {}", info.message());
+        let mem_info = blueos::allocator::memory_info();
+        semihosting::println!(
+            "Memory: total={} used={} max={}",
+            mem_info.total,
+            mem_info.used,
+            mem_info.max_used
+        );
     }
+
+    #[cfg(use_defmt)]
+    {
+        defmt::error!("{}", defmt::Display2Format(info));
+        defmt::error!("Oops: {}", defmt::Display2Format(&info.message()));
+        let mem_info = blueos::allocator::memory_info();
+        defmt::error!(
+            "Memory: total={} used={} max={}",
+            mem_info.total,
+            mem_info.used,
+            mem_info.max_used
+        );
+    }
+    loop {}
 }
+
+// fn panic(_info: &core::panic::PanicInfo) -> ! {
+//     loop {
+//         core::hint::spin_loop();
+//     }
+// }
