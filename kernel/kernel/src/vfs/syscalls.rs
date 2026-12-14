@@ -642,6 +642,75 @@ pub fn faccessat(dirfd: c_int, path: *const c_char, mode: c_int, _flags: c_int) 
     }
 }
 
+/// `O_NOCTTY`: opening a terminal never makes it the controlling terminal
+/// here, so the bit is accepted and ignored. The vendored libc only exports
+/// it for Linux targets while this layer is built for every board, hence the
+/// numeric value.
+const O_NOCTTY: c_int = 0o400;
+
+/// Bits [`openat`] accepts: everything [`OpenFlags`] knows about, the access
+/// mode and [`O_NOCTTY`]. Any other bit (O_PATH, O_TMPFILE, O_DIRECT,
+/// O_ASYNC, O_NOATIME, O_DSYNC, ...) is rejected instead of being silently
+/// dropped by `OpenFlags::from_bits_truncate`.
+fn openat_flags_supported(flags: c_int) -> bool {
+    let allowed = OpenFlags::all().bits() | libc::O_ACCMODE | O_NOCTTY;
+    flags & !allowed == 0
+}
+
+/// Open `path` relative to `dirfd` (`AT_FDCWD` for the cwd) and return a new
+/// file descriptor.
+///
+/// `mode` only matters when `flags` carries `O_CREAT`. An absolute `path`
+/// ignores `dirfd`, as on Linux.
+pub fn openat(dirfd: c_int, path: *const c_char, flags: c_int, mode: libc::mode_t) -> c_int {
+    if path.is_null() {
+        return -libc::EFAULT;
+    }
+
+    let path_str = match unsafe { CStr::from_ptr(path).to_str() } {
+        Ok(s) => s,
+        Err(_) => return -libc::EINVAL,
+    };
+
+    if path_str.is_empty() {
+        return -libc::ENOENT;
+    }
+
+    // A reserved access mode would reach `AccessMode::from`, which panics on
+    // it, so it has to be rejected here.
+    if flags & libc::O_ACCMODE == libc::O_ACCMODE || !openat_flags_supported(flags) {
+        return -libc::EINVAL;
+    }
+
+    let dir = if path_str.starts_with('/') {
+        None
+    } else {
+        match resolve_dirfd(dirfd) {
+            Ok(dir) => Some(dir),
+            Err(errno) => return errno,
+        }
+    };
+
+    debug!(
+        "[openat] dirfd = {}, path = {}, flags = {}, mode = {:o}",
+        dirfd,
+        path_str,
+        flags_to_string(flags),
+        mode
+    );
+
+    let file = {
+        match path::open_path_at(dir.as_ref(), path_str, flags, mode) {
+            Ok(file) => Arc::new(file),
+            Err(e) => return e.to_errno(),
+        }
+    };
+
+    current_fd!(mut fd_manager, err: -libc::EBADF);
+    let fd = fd_manager.alloc_fd(file);
+    fd as i32
+}
+
 #[repr(C)]
 pub struct Timespec {
     pub tv_sec: libc::time_t,
@@ -956,6 +1025,117 @@ mod tests {
 
         let result = rmdir(TEST_DIR);
         assert_eq!(result, code::EOK.to_errno());
+    }
+
+    #[test]
+    fn test_openat_cwd_creates_file() {
+        assert_eq!(mkdir(TEST_DIR, 0o755), code::EOK.to_errno());
+
+        let path = c"/test/at.txt".as_ptr() as *const c_char;
+        let fd = openat(AT_FDCWD, path, libc::O_CREAT | libc::O_WRONLY, 0o644);
+        assert!(fd > 0);
+        assert_eq!(close(fd), code::EOK.to_errno());
+
+        // The file is reachable through the plain absolute path as well.
+        let fd = openat(AT_FDCWD, path, libc::O_RDONLY, 0);
+        assert!(fd > 0);
+        assert_eq!(close(fd), code::EOK.to_errno());
+
+        assert_eq!(unlink(path), code::EOK.to_errno());
+        assert_eq!(rmdir(TEST_DIR), code::EOK.to_errno());
+    }
+
+    #[test]
+    fn test_openat_relative_to_dirfd() {
+        assert_eq!(mkdir(TEST_DIR, 0o755), code::EOK.to_errno());
+        let dirfd = openat(AT_FDCWD, TEST_DIR, libc::O_RDONLY | libc::O_DIRECTORY, 0);
+        assert!(dirfd > 0);
+
+        let name = c"at-rel.txt".as_ptr() as *const c_char;
+        let fd = openat(dirfd, name, libc::O_CREAT | libc::O_WRONLY, 0o644);
+        assert!(fd > 0);
+        let data = b"openat";
+        assert_eq!(write(fd, data.as_ptr(), data.len()), data.len() as isize);
+        assert_eq!(close(fd), code::EOK.to_errno());
+
+        // The file was created under /test, not under the cwd.
+        let full = c"/test/at-rel.txt".as_ptr() as *const c_char;
+        let fd = openat(AT_FDCWD, full, libc::O_RDONLY, 0);
+        assert!(fd > 0);
+        let mut buf = [0u8; 16];
+        let n = read(fd, buf.as_mut_ptr(), buf.len());
+        assert_eq!(n, data.len() as isize);
+        assert_eq!(&buf[..data.len()], data);
+        assert_eq!(close(fd), code::EOK.to_errno());
+
+        // The same name relative to the directory fd resolves there too.
+        let fd = openat(dirfd, name, libc::O_RDONLY, 0);
+        assert!(fd > 0);
+        let n = read(fd, buf.as_mut_ptr(), buf.len());
+        assert_eq!(n, data.len() as isize);
+        assert_eq!(&buf[..data.len()], data);
+        assert_eq!(close(fd), code::EOK.to_errno());
+
+        assert_eq!(unlink(full), code::EOK.to_errno());
+        assert_eq!(close(dirfd), code::EOK.to_errno());
+        assert_eq!(rmdir(TEST_DIR), code::EOK.to_errno());
+    }
+
+    #[test]
+    fn test_openat_absolute_path_ignores_dirfd() {
+        assert_eq!(mkdir(TEST_DIR, 0o755), code::EOK.to_errno());
+
+        let path = c"/test/at-abs.txt".as_ptr() as *const c_char;
+        // An unusable dirfd is never looked at for an absolute path.
+        let fd = openat(-1, path, libc::O_CREAT | libc::O_WRONLY, 0o644);
+        assert!(fd > 0);
+        assert_eq!(close(fd), code::EOK.to_errno());
+
+        assert_eq!(unlink(path), code::EOK.to_errno());
+        assert_eq!(rmdir(TEST_DIR), code::EOK.to_errno());
+    }
+
+    #[test]
+    fn test_openat_dirfd_errors() {
+        assert_eq!(mkdir(TEST_DIR, 0o755), code::EOK.to_errno());
+        let file = openat(AT_FDCWD, TEST_PATH, libc::O_CREAT | libc::O_WRONLY, 0o644);
+        assert!(file > 0);
+        let rel = c"rel".as_ptr() as *const c_char;
+
+        // Relative path against a descriptor that is not open.
+        assert_eq!(openat(-1, rel, libc::O_RDONLY, 0), -libc::EBADF);
+        // Relative path against a descriptor that is not a directory.
+        assert_eq!(openat(file, rel, libc::O_RDONLY, 0), -libc::ENOTDIR);
+        // The same descriptor is ignored for an absolute path.
+        let fd = openat(file, TEST_PATH, libc::O_RDONLY, 0);
+        assert!(fd > 0);
+        assert_eq!(close(fd), code::EOK.to_errno());
+
+        assert_eq!(close(file), code::EOK.to_errno());
+        assert_eq!(unlink(TEST_PATH), code::EOK.to_errno());
+        assert_eq!(rmdir(TEST_DIR), code::EOK.to_errno());
+    }
+
+    #[test]
+    fn test_openat_invalid_params() {
+        let rel = c"rel".as_ptr() as *const c_char;
+
+        assert_eq!(
+            openat(AT_FDCWD, core::ptr::null(), libc::O_RDONLY, 0),
+            -libc::EFAULT
+        );
+        assert_eq!(
+            openat(AT_FDCWD, c"".as_ptr() as *const c_char, libc::O_RDONLY, 0),
+            -libc::ENOENT
+        );
+        // The reserved access mode would panic deeper down.
+        assert_eq!(openat(AT_FDCWD, rel, libc::O_ACCMODE, 0), -libc::EINVAL);
+        // A flag bit nothing knows about is rejected, not silently dropped.
+        // (0o10000000 is O_DIRECTORY here, so pick a bit no flag claims.)
+        assert_eq!(
+            openat(AT_FDCWD, rel, libc::O_RDONLY | 0o20000000, 0),
+            -libc::EINVAL
+        );
     }
 
     #[test]

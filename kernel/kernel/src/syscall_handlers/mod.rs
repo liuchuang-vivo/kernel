@@ -102,6 +102,14 @@ mod vfs_syscalls {
     pub fn faccessat(_dirfd: c_int, _path: *const c_char, _mode: c_int, _flags: c_int) -> c_int {
         -libc::ENOTSUP
     }
+    pub fn openat(
+        _dirfd: c_int,
+        _path: *const c_char,
+        _flags: c_int,
+        _mode: mode_t,
+    ) -> c_int {
+        -libc::ENOTSUP
+    }
     pub fn chdir(_path: *const c_char) -> i32 {
         -libc::ENOTSUP
     }

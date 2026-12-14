@@ -16,7 +16,15 @@ use crate::syscall_handlers::Context;
 use core::ffi::{c_char, c_int};
 
 #[inline]
+pub fn do_openat(dirfd: c_int, path: *const c_char, flags: c_int, mode: libc::mode_t) -> isize {
+    super::super::vfs_syscalls::openat(dirfd, path, flags, mode) as isize
+}
+
+#[inline]
 pub fn handle_context(ctx: &Context) -> usize {
-    log::info!("call openat {}", ctx.nr);
-    usize::MAX
+    map_args!(ctx.args, 0, dirfd, c_int);
+    map_args!(ctx.args, 1, path, *const c_char);
+    map_args!(ctx.args, 2, flags, c_int);
+    map_args!(ctx.args, 3, mode, libc::mode_t);
+    do_openat(dirfd, path, flags, mode) as usize
 }

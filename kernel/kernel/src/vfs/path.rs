@@ -163,11 +163,22 @@ fn resolve_path_follow(
     }
 }
 
-pub fn find_parent_and_name(path: &str) -> Option<(Arc<Dcache>, &str)> {
+/// Split `path` into its parent directory and final name.
+///
+/// A relative `path` is resolved against `dir` when given, else against the
+/// owning process's cwd. An absolute `path` always starts at the process
+/// root and ignores `dir`.
+pub fn find_parent_and_name_in<'a>(
+    dir: Option<&Arc<Dcache>>,
+    path: &'a str,
+) -> Option<(Arc<Dcache>, &'a str)> {
     match FilePath::new(path) {
         FilePath::Relative(path) => {
             let (parent, name) = split_path(path)?;
-            let dir = get_working_dir();
+            let dir = match dir {
+                Some(dir) => dir.clone(),
+                None => get_working_dir(),
+            };
             let root = get_root_for_current();
             let parent = lookup_in_dir(&root, dir, parent, true).ok()?;
             Some((parent, name))
@@ -181,11 +192,34 @@ pub fn find_parent_and_name(path: &str) -> Option<(Arc<Dcache>, &str)> {
     }
 }
 
+pub fn find_parent_and_name(path: &str) -> Option<(Arc<Dcache>, &str)> {
+    find_parent_and_name_in(None, path)
+}
+
 pub fn open_path(path: &str, flags: i32, mode: mode_t) -> Result<File, Error> {
+    open_path_at(None, path, flags, mode)
+}
+
+/// Open `path`, resolving a relative one against `dir`.
+///
+/// `dir` behaves as in [`resolve_path`]: `None` means the owning process's
+/// cwd, and an absolute `path` ignores it. `flags` must carry a valid access
+/// mode; the caller rejects unsupported bits.
+pub fn open_path_at(
+    dir: Option<&Arc<Dcache>>,
+    path: &str,
+    flags: i32,
+    mode: mode_t,
+) -> Result<File, Error> {
+    // Linux reports `ENOENT` for an empty path, while `lookup_in_dir`
+    // resolves it to the starting directory itself.
+    if path.is_empty() {
+        return Err(code::ENOENT);
+    }
     let open_flags = OpenFlags::from_bits_truncate(flags);
     let access_mode = AccessMode::from(flags);
     let follow = !open_flags.contains(OpenFlags::O_NOFOLLOW);
-    let dcache = match lookup_path_follow(path, follow) {
+    let dcache = match resolve_path_follow(dir, path, follow) {
         Ok(dcache) => {
             if dcache.type_() == InodeFileType::SymLink {
                 return Err(code::ELOOP);
@@ -210,7 +244,7 @@ pub fn open_path(path: &str, flags: i32, mode: mode_t) -> Result<File, Error> {
             if open_flags.contains(OpenFlags::O_DIRECTORY) || path.ends_with('/') {
                 return Err(code::ENOTDIR);
             }
-            let Some((parent, name)) = find_parent_and_name(path) else {
+            let Some((parent, name)) = find_parent_and_name_in(dir, path) else {
                 return Err(code::ENOENT);
             };
             if !parent.mode().is_writable() {
@@ -522,6 +556,9 @@ mod tests {
         root.new_symlink("loop_a", "loop_b").unwrap();
         root.new_symlink("loop_b", "loop_a").unwrap();
         root.new_symlink("dangling", "missing").unwrap();
+        // Inodes only hold a weak reference to the filesystem, so keep it
+        // alive for tests that create entries after the fixture returned.
+        core::mem::forget(fs);
         root
     }
 
@@ -689,6 +726,134 @@ mod tests {
 
         // Edge cases
         assert_eq!(split_path(""), None);
+    }
+
+    /// Open `path` with `open_path_at`, relative to `dir`.
+    fn open_in(dir: &Arc<Dcache>, path: &str, flags: i32) -> Result<File, Error> {
+        open_path_at(Some(dir), path, flags, 0o644)
+    }
+
+    fn dir_child(dir: &Arc<Dcache>, name: &str) -> Arc<Dcache> {
+        dir.new_child(
+            name,
+            InodeFileType::Directory,
+            InodeMode::from(0o755),
+            || None,
+        )
+        .unwrap()
+    }
+
+    /// Assert that opening `path` under `dir` fails with `err`.
+    fn assert_open_err(dir: &Arc<Dcache>, path: &str, flags: i32, err: Error) {
+        assert_eq!(open_in(dir, path, flags).err(), Some(err));
+    }
+
+    #[test]
+    fn open_path_at_resolves_relative_to_dir() {
+        let root = symlink_tree();
+        let dir = from_root(&root, "dir", true).unwrap();
+        let real = inode_of(&root, "dir/real", true);
+
+        let file = open_in(&dir, "real", libc::O_RDONLY).unwrap();
+        assert!(Arc::ptr_eq(file.dcache().inode(), &real));
+        // Symbolic links inside `dir` are still followed.
+        let file = open_in(&dir, "to_real", libc::O_RDONLY).unwrap();
+        assert!(Arc::ptr_eq(file.dcache().inode(), &real));
+        // Names that only exist at the tree root are not visible from `dir`.
+        assert_open_err(&dir, "abs", libc::O_RDONLY, code::ENOENT);
+        assert_open_err(&dir, "missing", libc::O_RDONLY, code::ENOENT);
+    }
+
+    #[test]
+    fn open_path_at_ignores_dir_for_absolute_path() {
+        let root = symlink_tree();
+        let dir = from_root(&root, "dir", true).unwrap();
+        // The tree is not the global root, so an absolute path into it fails
+        // even though `dir` could reach the same file.
+        assert_open_err(&dir, "/dir/real", libc::O_RDONLY, code::ENOENT);
+        // `/dev` lives in the global root, which `dir` does not contain.
+        assert_eq!(dir.lookup("dev").err(), Some(code::ENOENT));
+        let file = open_in(&dir, "/dev", libc::O_RDONLY).unwrap();
+        assert!(get_root_dir().lookup("dev").is_ok());
+        assert_eq!(file.dcache().type_(), InodeFileType::Directory);
+        assert!(!Arc::ptr_eq(file.dcache().inode(), dir.inode()));
+    }
+
+    #[test]
+    fn open_path_at_creates_under_dir() {
+        let root = symlink_tree();
+        let dir = from_root(&root, "dir", true).unwrap();
+
+        let file = open_in(&dir, "created", libc::O_CREAT | libc::O_WRONLY).unwrap();
+        assert_eq!(file.dcache().type_(), InodeFileType::Regular);
+        assert!(dir.lookup("created").is_ok());
+        // The new file hangs off `dir`, not off the tree root.
+        assert_eq!(root.lookup("created").err(), Some(code::ENOENT));
+
+        // Existing file, no O_CREAT: plain open.
+        assert!(open_in(&dir, "created", libc::O_WRONLY).is_ok());
+        // Existing file, O_CREAT | O_EXCL: refused.
+        assert_open_err(
+            &dir,
+            "created",
+            libc::O_CREAT | libc::O_WRONLY | libc::O_EXCL,
+            code::EEXIST,
+        );
+    }
+
+    #[test]
+    fn open_path_at_flag_errors() {
+        let root = symlink_tree();
+        let dir = from_root(&root, "dir", true).unwrap();
+
+        assert_open_err(
+            &dir,
+            "to_real",
+            libc::O_RDONLY | libc::O_NOFOLLOW,
+            code::ELOOP,
+        );
+        assert_open_err(
+            &dir,
+            "real",
+            libc::O_RDONLY | libc::O_DIRECTORY,
+            code::ENOTDIR,
+        );
+        assert_open_err(
+            &dir,
+            "newdir",
+            libc::O_CREAT | libc::O_WRONLY | libc::O_DIRECTORY,
+            code::ENOTDIR,
+        );
+        assert_open_err(&dir, "", libc::O_RDONLY, code::ENOENT);
+    }
+
+    #[test]
+    fn find_parent_and_name_in_starts_at_dir() {
+        let root = symlink_tree();
+        let dir = from_root(&root, "dir", true).unwrap();
+        let sub = dir_child(&dir, "sub");
+
+        let (parent, name) = find_parent_and_name_in(Some(&dir), "sub/x").unwrap();
+        assert!(Arc::ptr_eq(&parent, &sub));
+        assert_eq!(name, "x");
+
+        // The starting directory decides which `dir` the parent resolves to.
+        let (parent, name) = find_parent_and_name_in(Some(&root), "dir/x").unwrap();
+        assert!(Arc::ptr_eq(&parent, &dir));
+        assert_eq!(name, "x");
+
+        // A bare name splits against the starting directory itself.
+        let (parent, name) = find_parent_and_name_in(Some(&dir), "real").unwrap();
+        assert!(Arc::ptr_eq(&parent, &dir));
+        assert_eq!(name, "real");
+
+        // An absolute path ignores the starting directory.
+        let (parent, name) = find_parent_and_name_in(Some(&dir), "/dev").unwrap();
+        assert!(!Arc::ptr_eq(&parent, &dir));
+        assert_eq!(name, "dev");
+
+        assert!(find_parent_and_name_in(Some(&dir), "missing/x").is_none());
+        assert!(find_parent_and_name_in(Some(&dir), "").is_none());
     }
 
     #[test]
