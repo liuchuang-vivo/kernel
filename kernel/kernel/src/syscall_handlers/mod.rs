@@ -1280,6 +1280,7 @@ syscall_table! {
     (Faccessat2, sys_faccessat2),
     (Openat, sys_openat),
     (Read, sys_read),
+    (Fstat, sys_fstat),
 }
 
 #[cfg(not(enable_syscall))]

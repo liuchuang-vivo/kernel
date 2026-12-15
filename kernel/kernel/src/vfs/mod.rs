@@ -49,7 +49,7 @@ mod tmpfs;
 mod utils;
 use alloc::string::String;
 pub(crate) use dcache::Dcache;
-pub use file::{AccessMode, File, FileOps};
+pub use file::{AccessMode, File, FileAttr, FileOps};
 #[cfg(enable_process)]
 pub(crate) use path::default_process_fs;
 pub use path::open_path;

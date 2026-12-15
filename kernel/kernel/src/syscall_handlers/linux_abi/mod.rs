@@ -17,6 +17,8 @@ pub(super) mod sys_brk;
 pub(super) mod sys_faccessat;
 pub(super) mod sys_faccessat2;
 #[cfg(all(enable_process, paging))]
+pub(super) mod sys_fstat;
+#[cfg(all(enable_process, paging))]
 pub(super) mod sys_mmap;
 #[cfg(all(enable_process, paging))]
 pub(super) mod sys_munmap;
@@ -26,7 +28,7 @@ pub(super) mod sys_read;
 
 #[cfg(not(all(enable_process, paging)))]
 pub(super) use unsupported::{
-    self as sys_brk, self as sys_mmap, self as sys_munmap, self as sys_read,
+    self as sys_brk, self as sys_fstat, self as sys_mmap, self as sys_munmap, self as sys_read,
 };
 
 #[cfg(not(all(enable_process, paging)))]
