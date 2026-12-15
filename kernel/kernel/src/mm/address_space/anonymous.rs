@@ -145,6 +145,20 @@ impl AddressSpace {
     pub(crate) fn resolve_page_fault(&self, fault: &PageFaultInfo) -> Result<(), UserFaultError> {
         self.state.irqsave_lock().resolve_page_fault(fault)
     }
+
+    /// Copy `src` into the user range starting at `destination`, holding the
+    /// address-space lock once for the whole transfer.
+    ///
+    /// Returns the number of bytes delivered. Once a prefix has been delivered
+    /// a later failure reports that prefix as `Ok`, so a `read` whose buffer
+    /// goes bad half way returns what was already copied.
+    pub(crate) fn copy_to_user(
+        &self,
+        destination: usize,
+        src: &[u8],
+    ) -> Result<usize, UserFaultError> {
+        self.state.irqsave_lock().copy_to_user(destination, src)
+    }
 }
 
 fn validate_anonymous_flags(flags: MemFlags) -> Result<(), error::Error> {
@@ -162,6 +176,16 @@ fn attributes(flags: MemFlags) -> MemAttribute {
     MemAttribute {
         flags,
         memory_type: MemType::Normal(CachePolicy::WriteBack),
+    }
+}
+
+/// Report a failed transfer that already delivered a prefix as a short copy,
+/// matching the `read` contract of returning what reached the user buffer.
+fn delivered(copied: usize, reason: UserFaultError) -> Result<usize, UserFaultError> {
+    if copied > 0 {
+        Ok(copied)
+    } else {
+        Err(reason)
     }
 }
 
@@ -186,6 +210,75 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         .map_err(|_| error::code::ENOMEM)?;
         self.cow_pages.retain(|&cow| cow != base);
         Ok(true)
+    }
+
+    /// Copy `src` into the user range starting at `destination`, one page at a
+    /// time. The caller holds the address-space lock and must not call back into
+    /// any [`AddressSpace`] wrapper while it does.
+    ///
+    /// The user pointer is never dereferenced: every page is validated against
+    /// the VMAs, backed on demand, detached from a fork peer and then written
+    /// through the kernel's direct mapping of its frame. A bad pointer
+    /// therefore yields [`UserFaultError::Unmapped`] instead of a kernel fault.
+    pub(super) fn copy_to_user(
+        &mut self,
+        destination: usize,
+        src: &[u8],
+    ) -> Result<usize, UserFaultError> {
+        let page = PageEntry::PAGE_SIZE;
+        if destination.checked_add(src.len()).is_none() {
+            return Err(UserFaultError::Unmapped);
+        }
+        let mut copied = 0;
+        while copied < src.len() {
+            let cursor = destination + copied;
+            let base = cursor & !(page - 1);
+            if base > MAX_USERSPACE_VADDR {
+                return delivered(copied, UserFaultError::Unmapped);
+            }
+            let Some(vma) = self
+                .vmas
+                .range(..=cursor)
+                .next_back()
+                .map(|(_, vma)| *vma)
+                .filter(|vma| vma.contains(cursor))
+            else {
+                return delivered(copied, UserFaultError::Unmapped);
+            };
+            if !vma.flags().contains(MemFlags::USER | MemFlags::WRITE) {
+                return delivered(copied, UserFaultError::AccessDenied);
+            }
+            // Probe first: a mapped image page is already backed, yet
+            // `resolve_page_fault` reports it as unsupported.
+            if self.mapper.translate(base).is_none() {
+                let fault = PageFaultInfo {
+                    fault_address: Some(VirtualAddress::new(base)),
+                    kind: Some(PageFaultKind::Translation),
+                    access: FaultAccess::Write,
+                    level: None,
+                };
+                if let Err(reason) = self.resolve_page_fault(&fault) {
+                    return delivered(copied, reason);
+                }
+            }
+            // Every page of a writable VMA is shared after a fork, so detach
+            // unconditionally. The new leaf must be readable to be writable.
+            if self
+                .make_page_private(base, vma.flags() | MemFlags::READ)
+                .is_err()
+            {
+                return delivered(copied, UserFaultError::OutOfMemory);
+            }
+            // Detaching replaces the frame, so translate the page again.
+            let Some(physical) = self.mapper.translate(cursor) else {
+                return delivered(copied, UserFaultError::Unmapped);
+            };
+            let chunk = (page - (cursor - base)).min(src.len() - copied);
+            let target = crate::mm::kernel_phys_to_virt(physical).into_raw() as *mut u8;
+            unsafe { core::ptr::copy(src.as_ptr().add(copied), target, chunk) };
+            copied += chunk;
+        }
+        Ok(copied)
     }
 
     fn populate_anonymous(
@@ -659,6 +752,108 @@ mod tests {
             state.resolve_page_fault(&translation(p, FaultAccess::Read)),
             Err(UserFaultError::OutOfMemory)
         );
+        assert!(state.anonymous_pages.is_empty());
+        assert!(state.mapper.translate(p).is_none());
+        assert_eq!(allocator.frame_stats().unwrap().free, free);
+    }
+
+    #[test]
+    fn copy_to_user_backs_unmapped_anonymous_pages() {
+        const PAGE: usize = PageEntry::PAGE_SIZE;
+        const LEN: usize = 3 * PAGE / 2;
+        let space = AddressSpace::new().unwrap();
+        let rw = MemFlags::USER | MemFlags::READ | MemFlags::WRITE;
+        let end = space.user_end();
+        let start = end - 2 * PAGE;
+        space.reserve_anonymous(start, end, rw).unwrap();
+        let bytes = [0x5a; LEN];
+        assert_eq!(space.copy_to_user(start, &bytes), Ok(LEN));
+        let mut read_back = [0; LEN];
+        space.read_image(start, &mut read_back).unwrap();
+        assert_eq!(read_back, bytes);
+        assert_eq!(space.state.irqsave_lock().anonymous_pages.len(), 2);
+        // An empty transfer touches no page table at all.
+        let before = space.state.irqsave_lock().anonymous_pages.len();
+        assert_eq!(space.copy_to_user(end - PAGE, &[]), Ok(0));
+        assert_eq!(space.state.irqsave_lock().anonymous_pages.len(), before);
+    }
+
+    #[test]
+    fn copy_to_user_rejects_unwritable_and_unmapped_ranges() {
+        let p = PageEntry::PAGE_SIZE;
+        let space = AddressSpace::new().unwrap();
+        let read = MemFlags::USER | MemFlags::READ;
+        let rw = read | MemFlags::WRITE;
+        let end = space.user_end();
+        space.reserve_anonymous(p, 2 * p, read).unwrap();
+        space.reserve_anonymous(2 * p, 3 * p, rw).unwrap();
+        // Read-only reservation, address outside every VMA, NULL and a kernel
+        // address all fail without faulting the kernel.
+        assert_eq!(space.copy_to_user(p, &[1]), Err(UserFaultError::AccessDenied));
+        assert_eq!(
+            space.copy_to_user(3 * p, &[1]),
+            Err(UserFaultError::Unmapped)
+        );
+        assert_eq!(space.copy_to_user(0, &[1]), Err(UserFaultError::Unmapped));
+        assert_eq!(
+            space.copy_to_user(usize::MAX - 3, &[1, 2, 3, 4, 5]),
+            Err(UserFaultError::Unmapped)
+        );
+        // The writable page is still backed on demand when it is the target.
+        assert_eq!(space.copy_to_user(2 * p, &[0x11]), Ok(1));
+    }
+
+    #[test]
+    fn copy_to_user_delivers_the_valid_prefix() {
+        const PAGE: usize = PageEntry::PAGE_SIZE;
+        let space = AddressSpace::new().unwrap();
+        let rw = MemFlags::USER | MemFlags::READ | MemFlags::WRITE;
+        space.reserve_anonymous(PAGE, 2 * PAGE, rw).unwrap();
+        let bytes = [0x77; 2 * PAGE];
+        assert_eq!(space.copy_to_user(PAGE, &bytes), Ok(PAGE));
+        let mut read_back = [0; PAGE];
+        space.read_image(PAGE, &mut read_back).unwrap();
+        assert_eq!(read_back, bytes[..PAGE]);
+    }
+
+    #[test]
+    fn copy_to_user_detaches_forked_pages() {
+        let p = PageEntry::PAGE_SIZE;
+        let parent = AddressSpace::new().unwrap();
+        let rw = MemFlags::USER | MemFlags::READ | MemFlags::WRITE;
+        let end = parent.user_end();
+        let start = end - p;
+        parent.reserve_anonymous(start, end, rw).unwrap();
+        parent.resolve_page_fault(&translation(start, FaultAccess::Write)).unwrap();
+        parent.write_image(start, &[0xa5]).unwrap();
+        let child = AddressSpace::new().unwrap();
+        child.duplicate_from(&parent).unwrap();
+        assert_eq!(child.copy_to_user(start, &[0x3c]), Ok(1));
+        let mut byte = [0];
+        child.read_image(start, &mut byte).unwrap();
+        assert_eq!(byte, [0x3c]);
+        parent.read_image(start, &mut byte).unwrap();
+        assert_eq!(byte, [0xa5]);
+        assert!(child.state.irqsave_lock().cow_pages.is_empty());
+        // The parent still shares its own page and must detach it on its own write.
+        assert!(parent.state.irqsave_lock().cow_pages.contains(&start));
+        assert_eq!(parent.copy_to_user(start, &[0x66]), Ok(1));
+        parent.read_image(start, &mut byte).unwrap();
+        assert_eq!(byte, [0x66]);
+    }
+
+    #[test]
+    fn copy_to_user_oom_leaves_no_leak() {
+        use crate::mm::paging::first_fit::{tests::Fixture, FrameState};
+        let fixture = Fixture::new([FrameState::Free; 2]);
+        let allocator = fixture.frame_allocator();
+        let mut state = AddressSpaceState::new(allocator).unwrap();
+        let p = PageEntry::PAGE_SIZE;
+        let mut vma = Vma::new(p, 2 * p, MemFlags::USER | MemFlags::READ | MemFlags::WRITE).unwrap();
+        vma.anonymous = true;
+        state.vmas.insert(p, vma);
+        let free = allocator.frame_stats().unwrap().free;
+        assert_eq!(state.copy_to_user(p, &[1]), Err(UserFaultError::OutOfMemory));
         assert!(state.anonymous_pages.is_empty());
         assert!(state.mapper.translate(p).is_none());
         assert_eq!(allocator.frame_stats().unwrap().free, free);
