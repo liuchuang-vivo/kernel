@@ -1279,6 +1279,7 @@ syscall_table! {
     (Faccessat, sys_faccessat),
     (Faccessat2, sys_faccessat2),
     (Openat, sys_openat),
+    (Close, sys_close),
     (Read, sys_read),
     (Fstat, sys_fstat),
 }

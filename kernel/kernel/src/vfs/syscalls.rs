@@ -1149,6 +1149,27 @@ mod tests {
     }
 
     #[test]
+    fn test_close_releases_fd_once() {
+        assert_eq!(mkdir(TEST_DIR, 0o755), code::EOK.to_errno());
+
+        // A regular file: the descriptor is gone after the first close, and a
+        // second close on the same number must fail instead of double-closing.
+        let fd = open(TEST_PATH, libc::O_CREAT | libc::O_WRONLY, 0o644);
+        assert!(fd > 0);
+        assert_eq!(close(fd), code::EOK.to_errno());
+        assert_eq!(close(fd), code::EBADF.to_errno());
+
+        // A directory descriptor is closed the same way.
+        let dirfd = open(TEST_DIR, libc::O_RDONLY | libc::O_DIRECTORY, 0);
+        assert!(dirfd > 0);
+        assert_eq!(close(dirfd), code::EOK.to_errno());
+        assert_eq!(close(dirfd), code::EBADF.to_errno());
+
+        assert_eq!(unlink(TEST_PATH), code::EOK.to_errno());
+        assert_eq!(rmdir(TEST_DIR), code::EOK.to_errno());
+    }
+
+    #[test]
     fn test_read_invalid_params() {
         // Test with null buffer
         let result = read(0, core::ptr::null_mut(), 100);

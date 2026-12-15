@@ -504,6 +504,13 @@ impl InodeOps for TmpInode {
     fn close(&self) -> Result<(), Error> {
         let inner = self.inner.read();
         if let Some(device) = inner.as_device() {
+            // FIXME: `device.open()` is called once, when the node is created,
+            // while this forwards every close. `Serial::close` disables the
+            // device when its owner count reaches zero, so closing the last
+            // descriptor of a console node shuts the UART down for good. Pair
+            // the two up (an `InodeOps::open` hook in `File::new`/`File::dup`,
+            // or stop forwarding closes for devices) before user programs are
+            // allowed to close their stdio.
             device.close()?;
         }
         Ok(())

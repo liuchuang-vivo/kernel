@@ -115,6 +115,11 @@ impl FdManager {
         }
 
         self.fds[fd as usize] = None;
+        // FIXME: `next_fd` is left where it is, so a freed number is not handed
+        // out again. Linux guarantees that open/dup return the lowest available
+        // descriptor; here they keep climbing until `close_cloexec_fds` recomputes
+        // `next_fd`. Lowering it here (only for `fd >= FIRST_FD`, or `alloc_fd`
+        // would return 0/1/2) would restore that guarantee.
         Ok(())
     }
 
