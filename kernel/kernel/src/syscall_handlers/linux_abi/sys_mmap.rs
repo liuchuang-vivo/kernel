@@ -22,6 +22,10 @@ const MAP_SHARED: usize = 0x01;
 const MAP_PRIVATE: usize = 0x02;
 const MAP_FIXED: usize = 0x10;
 const MAP_ANONYMOUS: usize = 0x20;
+// Legacy flags Linux accepts and ignores. glibc's loader still passes
+// MAP_DENYWRITE when it reserves the address range of a shared object.
+const MAP_DENYWRITE: usize = 0x800;
+const MAP_EXECUTABLE: usize = 0x1000;
 const MAP_NORESERVE: usize = 0x4000;
 const MAP_POPULATE: usize = 0x8000;
 const MAP_STACK: usize = 0x20000;
@@ -72,6 +76,8 @@ pub fn do_mmap(
         | MAP_PRIVATE
         | MAP_FIXED
         | MAP_ANONYMOUS
+        | MAP_DENYWRITE
+        | MAP_EXECUTABLE
         | MAP_NORESERVE
         | MAP_POPULATE
         | MAP_STACK
@@ -210,5 +216,14 @@ pub fn handle_context(ctx: &Context) -> usize {
     map_args!(ctx.args, 3, flags, usize);
     map_args!(ctx.args, 4, fd, i32);
     map_args!(ctx.args, 5, offset, isize);
+    log::info!(
+        "mmap(0x{:x}, {}, {}, 0x{:x}, {}, {})",
+        addr,
+        length,
+        prot,
+        flags,
+        fd,
+        offset
+    );
     do_mmap(addr, length, prot, flags, fd, offset) as usize
 }
