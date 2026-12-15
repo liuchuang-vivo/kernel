@@ -26,10 +26,15 @@ pub(super) mod sys_munmap;
 pub(super) mod sys_openat;
 #[cfg(all(enable_process, paging))]
 pub(super) mod sys_read;
+#[cfg(all(enable_process, paging))]
+pub(super) mod sys_write;
+#[cfg(all(enable_process, paging))]
+pub(super) mod sys_writev;
 
 #[cfg(not(all(enable_process, paging)))]
 pub(super) use unsupported::{
     self as sys_brk, self as sys_fstat, self as sys_mmap, self as sys_munmap, self as sys_read,
+    self as sys_write, self as sys_writev,
 };
 
 #[cfg(not(all(enable_process, paging)))]
