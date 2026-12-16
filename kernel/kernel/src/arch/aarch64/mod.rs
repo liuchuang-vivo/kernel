@@ -217,6 +217,8 @@ macro_rules! aarch64_save_context {
         str x8, [sp, #{spsr}]
         mrs x8, sp_el0
         str x8, [sp, #{sp_el0}]
+        mrs x8, tpidr_el0
+        str x8, [sp, #{tpidr_el0}]
         stp q0, q1, [sp, #{v0}]
         stp q2, q3, [sp, #{v2}]
         stp q4, q5, [sp, #{v4}]
@@ -278,6 +280,10 @@ macro_rules! aarch64_restore_context {
 1:
         ldr x8, [sp, #{sp_el0}]
         msr sp_el0, x8
+        // TPIDR_EL0 is the userspace TLS base. Kernel threads never use it,
+        // so it is only installed on EL0 returns, mirroring sp_el0 above.
+        ldr x8, [sp, #{tpidr_el0}]
+        msr tpidr_el0, x8
 2:
         ldp x0, x1, [sp, #{x0}]
         ldp x2, x3, [sp, #{x2}]
@@ -369,6 +375,11 @@ pub struct Context {
     pub v31: [u64; 2],
     pub fpcr: u64,
     pub fpsr: u64,
+    /// Userspace TLS base (`TPIDR_EL0`), tracked per thread so a forked or
+    /// migrated thread always runs with its own value instead of whatever the
+    /// previous thread on that CPU left behind. Kept after the vector
+    /// registers so the 16-byte-aligned `stp q` offsets are unchanged.
+    pub tpidr_el0: usize,
 }
 
 impl Context {
@@ -425,6 +436,9 @@ impl Context {
     /// Replace the active syscall-return frame with a fresh user image.
     pub(crate) fn replace_current_user_image(&mut self, entry: usize, stack: usize) {
         self.init_user(entry, stack);
+        // The new image has not set up TLS yet; do not leak the old image's
+        // TPIDR_EL0 into it.
+        self.tpidr_el0 = 0;
         self.x0 = 0;
         self.x1 = 0;
         self.x2 = 0;
