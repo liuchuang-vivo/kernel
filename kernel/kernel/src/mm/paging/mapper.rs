@@ -208,6 +208,15 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
             .or_else(|| (entry != 0 && entry & (P::PAGE_SIZE - 1) == 0).then_some(entry))
     }
 
+    /// Report whether a page already owns backing, whether or not its leaf is
+    /// currently accessible: a live descriptor and a retired bare PFN both
+    /// count. Unlike [`Self::translate`] this does not require the valid bit,
+    /// so a page revoked by a `NONE` reprotect still reads as backed.
+    pub(crate) fn has_backing(&self, va: usize) -> bool {
+        self.existing_slot(va)
+            .is_some_and(|slot| Self::recover_pfn(unsafe { slot.read() }).is_some())
+    }
+
     /// Back an exclusively reserved VA range with individually owned frames.
     /// Mapping attributes, backing initialization and translation synchronization
     /// are supplied by the caller. Failure restores an unmapped range.

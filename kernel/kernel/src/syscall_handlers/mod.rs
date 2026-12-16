@@ -1276,6 +1276,7 @@ syscall_table! {
     (Mmap, sys_mmap),
     (Brk, sys_brk),
     (Munmap, sys_munmap),
+    (Mprotect, sys_mprotect),
     (Faccessat, sys_faccessat),
     (Faccessat2, sys_faccessat2),
     (Openat, sys_openat),

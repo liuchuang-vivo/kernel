@@ -129,6 +129,24 @@ impl AddressSpace {
         self.state.irqsave_lock().unmap_anonymous(start, len)
     }
 
+    /// Linux `mprotect`: apply `flags` to the already-backed pages of
+    /// `[start, start + len)` and record them for every page backed later.
+    /// Bytes are rounded up to whole pages, like Linux.
+    ///
+    /// The range must be mapped at its boundaries; holes inside it are
+    /// rejected with [`ENOMEM`](error::code::ENOMEM). The heap, the managed
+    /// stack and loaded-image VMAs keep their metadata: the range may only be
+    /// contained in the heap, and an image VMA is reprotected page by page
+    /// because its pages are described by the ELF protection level. A
+    /// write-granting call detaches fork-shared pages.
+    ///
+    /// A partial leaf failure leaves the VMA metadata untouched but cannot undo
+    /// leaves already reprotected. The failure is detected before any metadata is
+    /// rewritten, so the call reports the error alone.
+    pub fn mprotect(&self, start: usize, len: usize, flags: MemFlags) -> Result<(), error::Error> {
+        self.state.irqsave_lock().mprotect(start, len, flags)
+    }
+
     /// Eagerly back an anonymous mapping and copy an initial byte image into it.
     /// Used for private file mappings until a shared page cache is available.
     pub fn populate_anonymous(
@@ -564,6 +582,173 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         Ok(())
     }
 
+    fn mprotect(&mut self, start: usize, len: usize, flags: MemFlags) -> Result<(), error::Error> {
+        let page = PageEntry::PAGE_SIZE;
+        if !start.is_multiple_of(page) {
+            return Err(error::code::EINVAL);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        let rounded = len.checked_add(page - 1).ok_or(error::code::ENOMEM)? & !(page - 1);
+        let end = start.checked_add(rounded).ok_or(error::code::ENOMEM)?;
+        if start > MAX_USERSPACE_VADDR || end > MAX_USERSPACE_VADDR + 1 {
+            return Err(error::code::ENOMEM);
+        }
+        validate_anonymous_flags(flags)?;
+        // The heap VMA must keep ending exactly at the rounded break so that
+        // `set_brk` can grow or shrink it. Allow only a range that contains it
+        // whole; a partial overlap is rejected.
+        if self.heap_start != 0 {
+            let heap_end = self
+                .heap_break
+                .checked_add(page - 1)
+                .ok_or(error::code::EINVAL)?
+                & !(page - 1);
+            if start < heap_end
+                && end > self.heap_start
+                && !(start <= self.heap_start && end >= heap_end)
+            {
+                return Err(error::code::EINVAL);
+            }
+        }
+        // Snapshot the affected VMAs: the page pass below mutates the mapper
+        // and the COW ledger, and the metadata is rewritten last.
+        let overlap_count = self
+            .vmas
+            .range(..end)
+            .filter(|(_, vma)| vma.end() > start)
+            .count();
+        let mut overlaps = Vec::new();
+        overlaps
+            .try_reserve(overlap_count)
+            .map_err(|_| error::code::ENOMEM)?;
+        overlaps.extend(
+            self.vmas
+                .range(..end)
+                .filter_map(|(&vstart, &vma)| (vma.end() > start).then_some((vstart, vma))),
+        );
+        // The managed stack and its guard are not mprotectable: the guard has to
+        // stay inaccessible and the stack has to keep its exact `[bottom, top)`
+        // span for `duplicate_from`.
+        if overlaps.iter().any(|(vstart, _)| {
+            self.user_stack
+                .is_some_and(|layout| *vstart == layout.guard_start() || *vstart == layout.bottom())
+        }) {
+            return Err(error::code::EINVAL);
+        }
+        // The range must be mapped at both ends with no hole in between; Linux
+        // reports an unmapped range as ENOMEM.
+        let mut covered = start;
+        for (_, vma) in &overlaps {
+            if vma.start() > covered {
+                return Err(error::code::ENOMEM);
+            }
+            covered = covered.max(vma.end());
+        }
+        if covered < end {
+            return Err(error::code::ENOMEM);
+        }
+        let mut overlap_index = 0;
+        for va in (start..end).step_by(page) {
+            while overlaps
+                .get(overlap_index)
+                .is_some_and(|(_, vma)| vma.end() <= va)
+            {
+                overlap_index += 1;
+            }
+            let Some((_, vma)) = overlaps.get(overlap_index) else {
+                break;
+            };
+            debug_assert!(vma.contains(va));
+            let old_flags = vma.flags();
+            // Backing is decided without the valid bit: a page retired by an
+            // earlier `PROT_NONE` still owns its frame and must be touched.
+            if !self.mapper.has_backing(va) {
+                continue;
+            }
+            let detach = flags.contains(MemFlags::WRITE)
+                && (self.cow_pages.contains(&va) || !old_flags.contains(MemFlags::WRITE));
+            let result = if detach {
+                // `copy_on_write` replaces a valid leaf, so restore a readable
+                // descriptor for a page previously retired to a bare PFN.
+                let restored = if self.mapper.translate(va).is_some() {
+                    Ok(())
+                } else {
+                    unsafe {
+                        self.mapper.reprotect_range(
+                            VirtualAddress::new(va),
+                            page,
+                            attributes((old_flags | MemFlags::READ) & !MemFlags::WRITE),
+                            flush_tlb_all_inner_shareable,
+                        )
+                    }
+                };
+                match restored {
+                    Ok(()) => {
+                        let result = unsafe {
+                            self.mapper.copy_on_write(
+                                VirtualAddress::new(va),
+                                attributes(flags),
+                                flush_tlb_all_inner_shareable,
+                            )
+                        };
+                        if result.is_ok() {
+                            self.cow_pages.retain(|&cow| cow != va);
+                        }
+                        result
+                    }
+                    Err(reason) => Err(reason),
+                }
+            } else {
+                unsafe {
+                    self.mapper.reprotect_range(
+                        VirtualAddress::new(va),
+                        page,
+                        attributes(flags),
+                        flush_tlb_all_inner_shareable,
+                    )
+                }
+            };
+            if let Err(reason) = result {
+                log::warn!("mprotect failed for {va:#x}: {reason:?}");
+                return Err(error::code::ENOMEM);
+            }
+        }
+        // Record the new permissions for pages backed later. Image VMAs keep
+        // their metadata: their pages are described by the ELF protection
+        // level and `protect_image` only reprotects pages.
+        for (vstart, vma) in overlaps {
+            if !vma.anonymous {
+                continue;
+            }
+            if vma.start() >= start && vma.end() <= end {
+                if let Some(entry) = self.vmas.get_mut(&vstart) {
+                    entry.set_flags(flags);
+                }
+                continue;
+            }
+            self.vmas.remove(&vstart);
+            if vma.start() < start {
+                let mut left = vma;
+                left.set_end(start)?;
+                self.vmas.insert(left.start(), left);
+            }
+            if vma.end() > end {
+                let mut right = Vma::new(end, vma.end(), vma.flags())?;
+                right.anonymous = true;
+                self.vmas.insert(end, right);
+            }
+            let middle = Vma::new(vma.start().max(start), vma.end().min(end), flags)?;
+            // A VMA that straddles a boundary is anonymous by construction:
+            // managed stacks were rejected above and image VMAs never split.
+            let mut middle = middle;
+            middle.anonymous = true;
+            self.vmas.insert(middle.start(), middle);
+        }
+        Ok(())
+    }
+
     fn resolve_page_fault(&mut self, fault: &PageFaultInfo) -> Result<(), UserFaultError> {
         let addr = fault
             .fault_address
@@ -589,7 +774,12 @@ impl<F: FrameAllocator> AddressSpaceState<F> {
         };
         if fault.kind == Some(PageFaultKind::Permission) {
             let base = addr & !(PageEntry::PAGE_SIZE - 1);
+            // Only a page the VMA still lets us write may be detached: after
+            // `mprotect` narrows a fork-shared VMA to read-only the retired
+            // COW ledger entry outlives the permission, and detaching here
+            // would publish a writable leaf the fault would hit again.
             if fault.access == FaultAccess::Write
+                && vma.flags().contains(MemFlags::WRITE)
                 && self
                     .make_page_private(base, vma.flags())
                     .map_err(|_| UserFaultError::OutOfMemory)?
@@ -721,6 +911,15 @@ mod tests {
         PageFaultInfo {
             fault_address: Some(VirtualAddress::new(addr)),
             kind: Some(PageFaultKind::Translation),
+            access,
+            level: None,
+        }
+    }
+
+    fn permission(addr: usize, access: FaultAccess) -> PageFaultInfo {
+        PageFaultInfo {
+            fault_address: Some(VirtualAddress::new(addr)),
+            kind: Some(PageFaultKind::Permission),
             access,
             level: None,
         }
@@ -1043,5 +1242,274 @@ mod tests {
         assert!(state.anonymous_pages.is_empty());
         assert!(state.mapper.translate(p).is_none());
         assert_eq!(allocator.frame_stats().unwrap().free, free);
+    }
+
+    #[test]
+    fn mprotect_retires_and_restores_anonymous_backing() {
+        let p = PageEntry::PAGE_SIZE;
+        let space = AddressSpace::new().unwrap();
+        let rw = MemFlags::USER | MemFlags::READ | MemFlags::WRITE;
+        let ro = MemFlags::USER | MemFlags::READ;
+        let none = MemFlags::USER;
+        let start = p;
+        space.reserve_anonymous(start, 2 * p, rw).unwrap();
+        space.populate_anonymous(start, p, &[0xa5]).unwrap();
+        let physical = space.state.irqsave_lock().mapper.translate(start).unwrap();
+        // NONE retires the leaf but retains the frame for a later regrant.
+        space.mprotect(start, p, none).unwrap();
+        {
+            let state = space.state.irqsave_lock();
+            assert!(state.mapper.translate(start).is_none());
+            assert!(state.mapper.has_backing(start));
+            assert!(state.mapper.leaf_descriptor(start).is_none());
+        }
+        assert_eq!(space.state.irqsave_lock().vmas[&start].flags(), none);
+        assert_eq!(
+            space.resolve_page_fault(&translation(start, FaultAccess::Read)),
+            Err(UserFaultError::AccessDenied)
+        );
+        // Restoring access reuses the same frame and keeps the data.
+        space.mprotect(start, p, ro).unwrap();
+        {
+            let state = space.state.irqsave_lock();
+            assert_eq!(state.mapper.translate(start).unwrap(), physical);
+            assert_eq!(state.vmas[&start].flags(), ro);
+        }
+        let mut byte = [0];
+        space.read_image(start, &mut byte).unwrap();
+        assert_eq!(byte, [0xa5]);
+    }
+
+    #[test]
+    fn mprotect_write_detaches_a_retired_shared_page() {
+        let p = PageEntry::PAGE_SIZE;
+        let space = AddressSpace::new().unwrap();
+        let rw = MemFlags::USER | MemFlags::READ | MemFlags::WRITE;
+        // USER-only ({}) flags on a retired page leave the VMA without WRITE, so
+        // regranting WRITE has to detach through the restore-then-COW path.
+        let start = p;
+        space.reserve_anonymous(start, 2 * p, rw).unwrap();
+        space.populate_anonymous(start, p, &[0xa5]).unwrap();
+        let shared = space.state.irqsave_lock().mapper.translate(start).unwrap();
+        space.mprotect(start, p, MemFlags::USER).unwrap();
+        space.state.irqsave_lock().cow_pages.push(start);
+        space.mprotect(start, p, rw).unwrap();
+        let state = space.state.irqsave_lock();
+        let private = state.mapper.translate(start).unwrap();
+        assert_ne!(private, shared);
+        assert_eq!(state.vmas[&start].flags(), rw);
+        assert!(!state.cow_pages.contains(&start));
+        drop(state);
+        let mut byte = [0];
+        space.read_image(start, &mut byte).unwrap();
+        assert_eq!(byte, [0xa5]);
+    }
+
+    #[test]
+    fn mprotect_fork_shared_write_grants_one_copy() {
+        let p = PageEntry::PAGE_SIZE;
+        let parent = AddressSpace::new().unwrap();
+        let rw = MemFlags::USER | MemFlags::READ | MemFlags::WRITE;
+        let ro = MemFlags::USER | MemFlags::READ;
+        let end = parent.user_end();
+        let start = end - p;
+        parent.reserve_anonymous(start, end, rw).unwrap();
+        parent
+            .resolve_page_fault(&translation(start, FaultAccess::Write))
+            .unwrap();
+        parent.write_image(start, &[0xa5]).unwrap();
+        let child = AddressSpace::new().unwrap();
+        child.duplicate_from(&parent).unwrap();
+        let shared = parent.state.irqsave_lock().mapper.translate(start).unwrap();
+        // Revoking write on the child keeps the shared mapping.
+        child.mprotect(start, p, ro).unwrap();
+        assert!(child.state.irqsave_lock().cow_pages.contains(&start));
+        assert_eq!(child.state.irqsave_lock().vmas[&start].flags(), ro);
+        assert_eq!(
+            child.resolve_page_fault(&permission(start, FaultAccess::Write)),
+            Err(UserFaultError::AccessDenied)
+        );
+        // Granting write again detaches once, without a second COW on the
+        // following permission fault.
+        child.mprotect(start, p, rw).unwrap();
+        {
+            let state = child.state.irqsave_lock();
+            assert!(!state.cow_pages.contains(&start));
+            assert_ne!(state.mapper.translate(start).unwrap(), shared);
+            // The detached leaf is writable, so no permission fault can repeat.
+            let entry = state.mapper.leaf_descriptor(start).unwrap();
+            assert_eq!((entry >> 6) & 3, 1, "EL0 read-write descriptor");
+        }
+        child.write_image(start, &[0x3c]).unwrap();
+        let mut byte = [0];
+        child.read_image(start, &mut byte).unwrap();
+        assert_eq!(byte, [0x3c]);
+        parent.read_image(start, &mut byte).unwrap();
+        assert_eq!(byte, [0xa5]);
+        let state = parent.state.irqsave_lock();
+        assert!(state.cow_pages.contains(&start));
+        assert_eq!(state.vmas[&start].flags(), rw);
+    }
+
+    #[test]
+    fn mprotect_records_flags_for_unbacked_pages() {
+        let p = PageEntry::PAGE_SIZE;
+        let space = AddressSpace::new().unwrap();
+        let rw = MemFlags::USER | MemFlags::READ | MemFlags::WRITE;
+        let ro = MemFlags::USER | MemFlags::READ;
+        space.reserve_anonymous(p, 2 * p, rw).unwrap();
+        space.mprotect(p, p, ro).unwrap();
+        assert_eq!(space.state.irqsave_lock().vmas[&p].flags(), ro);
+        assert_eq!(
+            space.resolve_page_fault(&translation(p, FaultAccess::Write)),
+            Err(UserFaultError::AccessDenied)
+        );
+        space
+            .resolve_page_fault(&translation(p, FaultAccess::Read))
+            .unwrap();
+        let state = space.state.irqsave_lock();
+        assert_eq!(state.anonymous_pages.as_slice(), &[p]);
+        let entry = state.mapper.leaf_descriptor(p).unwrap();
+        assert_eq!((entry >> 6) & 3, 3, "EL0 read-only descriptor");
+    }
+
+    #[test]
+    fn mprotect_rejects_invalid_flags_and_unmapped_ranges() {
+        let p = PageEntry::PAGE_SIZE;
+        let space = AddressSpace::new().unwrap();
+        let rw = MemFlags::USER | MemFlags::READ | MemFlags::WRITE;
+        let ro = MemFlags::USER | MemFlags::READ;
+        space.reserve_anonymous(p, 2 * p, rw).unwrap();
+        space.reserve_anonymous(3 * p, 4 * p, rw).unwrap();
+        let end = space.user_end();
+        assert_eq!(space.mprotect(p + 1, p, ro), Err(error::code::EINVAL));
+        // The zero-length no-op is decided before the flags are validated.
+        assert_eq!(space.mprotect(p, 0, MemFlags::empty()), Ok(()));
+        assert_eq!(space.mprotect(p, 0, MemFlags::USER), Ok(()));
+        assert_eq!(
+            space.mprotect(p, p, MemFlags::empty()),
+            Err(error::code::EINVAL)
+        );
+        assert_eq!(
+            space.mprotect(p, p, MemFlags::READ),
+            Err(error::code::EINVAL)
+        );
+        assert_eq!(
+            space.mprotect(p, p, MemFlags::USER | MemFlags::GLOBAL),
+            Err(error::code::EINVAL)
+        );
+        assert_eq!(
+            space.mprotect(p, p, MemFlags::USER | MemFlags::WRITE | MemFlags::EXECUTE),
+            Err(error::code::EINVAL)
+        );
+        // Holes, unmapped ranges and overflowing ranges are ENOMEM.
+        assert_eq!(space.mprotect(2 * p, p, ro), Err(error::code::ENOMEM));
+        assert_eq!(space.mprotect(p, 3 * p, ro), Err(error::code::ENOMEM));
+        assert_eq!(space.mprotect(4 * p, p, ro), Err(error::code::ENOMEM));
+        assert_eq!(space.mprotect(end, p, ro), Err(error::code::ENOMEM));
+        assert_eq!(space.mprotect(end - p, 2 * p, ro), Err(error::code::ENOMEM));
+        assert_eq!(space.mprotect(p, usize::MAX, ro), Err(error::code::ENOMEM));
+    }
+
+    #[test]
+    fn mprotect_protects_the_managed_stack() {
+        let p = PageEntry::PAGE_SIZE;
+        let space = AddressSpace::new().unwrap();
+        let ro = MemFlags::USER | MemFlags::READ;
+        let layout = space.init_user_stack(2 * p).unwrap();
+        assert_eq!(
+            space.mprotect(layout.guard_start(), p, ro),
+            Err(error::code::EINVAL)
+        );
+        assert_eq!(
+            space.mprotect(layout.bottom(), p, ro),
+            Err(error::code::EINVAL)
+        );
+        // The stack VMA must keep its exact [bottom, top) span for fork, so it
+        // is not reprotectable either.
+        assert_eq!(
+            space.mprotect(layout.bottom(), 2 * p, ro),
+            Err(error::code::EINVAL)
+        );
+        assert_eq!(
+            space.state.irqsave_lock().vmas[&layout.bottom()].flags(),
+            MemFlags::USER | MemFlags::READ | MemFlags::WRITE
+        );
+    }
+
+    #[test]
+    fn mprotect_keeps_the_heap_metadata_consistent() {
+        let p = PageEntry::PAGE_SIZE;
+        let space = AddressSpace::new().unwrap();
+        let ro = MemFlags::USER | MemFlags::READ;
+        space.initialize_brk(p).unwrap();
+        assert_eq!(space.set_brk(3 * p), 3 * p);
+        assert_eq!(
+            space.state.irqsave_lock().vmas[&p].flags(),
+            MemFlags::USER | MemFlags::READ | MemFlags::WRITE
+        );
+        // A partial overlap would detach the heap VMA from the break.
+        assert_eq!(space.mprotect(p, p, ro), Err(error::code::EINVAL));
+        // Covering the heap whole is allowed and keeps `set_brk` working.
+        space.mprotect(p, 2 * p, ro).unwrap();
+        assert_eq!(space.state.irqsave_lock().vmas[&p].flags(), ro);
+        assert_eq!(space.set_brk(2 * p), 2 * p);
+        assert_eq!(space.state.irqsave_lock().vmas[&p].flags(), ro);
+        assert_eq!(space.state.irqsave_lock().heap_break, 2 * p);
+        // A regranted break can grow back: the VMA still ends at the break.
+        assert_eq!(space.set_brk(3 * p), 3 * p);
+        assert_eq!(space.state.irqsave_lock().vmas[&p].end(), 3 * p);
+    }
+
+    #[test]
+    fn mprotect_splits_anonymous_vmas_and_spares_images() {
+        let p = PageEntry::PAGE_SIZE;
+        let space = AddressSpace::new().unwrap();
+        let rw = MemFlags::USER | MemFlags::READ | MemFlags::WRITE;
+        let ro = MemFlags::USER | MemFlags::READ;
+        space.reserve_anonymous(p, 5 * p, rw).unwrap();
+        space.mprotect(2 * p, p, ro).unwrap();
+        {
+            let state = space.state.irqsave_lock();
+            let flags: Vec<_> = state.vmas.values().map(|vma| vma.flags()).collect();
+            assert_eq!(flags, [rw, ro, rw]);
+            assert!(state.vmas.values().all(|vma| vma.anonymous));
+        }
+        // Image VMAs keep their metadata; only the leaves are rewritten.
+        let space = AddressSpace::new().unwrap();
+        space.load_image_range(p, 2 * p, rw).unwrap();
+        space.write_image(p, &[0xa5]).unwrap();
+        space.protect_image(p, 2 * p, MemFlags::empty()).unwrap();
+        space.mprotect(p, 2 * p, ro).unwrap();
+        let mut byte = [0];
+        space.read_image(p, &mut byte).unwrap();
+        assert_eq!(byte, [0xa5]);
+        assert_eq!(space.state.irqsave_lock().vmas[&p].flags(), rw);
+    }
+
+    #[test]
+    fn mprotect_failure_leaves_metadata_and_ledgers_untouched() {
+        use crate::mm::paging::first_fit::{tests::Fixture, FrameState};
+        let fixture = Fixture::new([FrameState::Free; 8]);
+        let allocator = fixture.frame_allocator();
+        let mut state = AddressSpaceState::new(allocator).unwrap();
+        let p = PageEntry::PAGE_SIZE;
+        let ro = MemFlags::USER | MemFlags::READ;
+        let mut vma = Vma::new(p, 2 * p, ro).unwrap();
+        vma.anonymous = true;
+        state.vmas.insert(p, vma);
+        state
+            .resolve_page_fault(&translation(p, FaultAccess::Read))
+            .unwrap();
+        state.cow_pages.push(p);
+        // Exhaust every frame so the write-grant cannot allocate a copy.
+        while allocator.alloc_frame().is_some() {}
+        assert_eq!(
+            state.mprotect(p, p, ro | MemFlags::WRITE),
+            Err(error::code::ENOMEM)
+        );
+        assert_eq!(state.vmas[&p].flags(), ro);
+        assert!(state.cow_pages.contains(&p));
+        assert_eq!(state.anonymous_pages.as_slice(), &[p]);
     }
 }
