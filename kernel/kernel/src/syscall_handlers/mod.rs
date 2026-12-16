@@ -1279,6 +1279,7 @@ syscall_table! {
     (Faccessat2, sys_faccessat2),
     (Chdir, sys_chdir),
     (Clone, sys_clone),
+    (Execve, sys_execve),
     (Openat, sys_openat),
     (Close, sys_close),
     (Read, sys_read),
