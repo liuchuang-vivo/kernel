@@ -651,60 +651,85 @@ impl AddressSpace {
                     .fork_shared_pages
                     .try_reserve(page_count)
                     .map_err(|_| error::code::ENOMEM)?;
-                let writable = vma.flags().contains(MemFlags::WRITE);
-                if writable {
-                    state
-                        .cow_pages
-                        .try_reserve(page_count)
-                        .map_err(|_| error::code::ENOMEM)?;
-                    parent_state
-                        .cow_pages
-                        .try_reserve(page_count)
-                        .map_err(|_| error::code::ENOMEM)?;
-                    for addr in (start..end).step_by(PageEntry::PAGE_SIZE) {
-                        state.cow_pages.push(addr);
-                        parent_state.cow_pages.push(addr);
-                    }
-                }
-                let flags = if writable {
-                    vma.flags() & !MemFlags::WRITE
-                } else {
-                    vma.flags()
-                };
-                if writable {
-                    unsafe {
-                        parent_state.mapper.reprotect_range(
-                            VirtualAddress::new(start),
-                            len,
-                            MemAttribute {
-                                flags,
-                                memory_type: MemType::Normal(CachePolicy::WriteBack),
-                            },
-                            flush_tlb_all_inner_shareable,
-                        )
-                    }
-                    .map_err(|_| error::code::ENOMEM)?;
-                }
-                let attributes = MemAttribute {
-                    flags,
-                    memory_type: MemType::Normal(CachePolicy::WriteBack),
-                };
-                // SAFETY: this space is inactive and exclusively owned by the
-                // caller; the destination range was just reserved and is empty.
-                let mapped = unsafe {
-                    state.mapper.duplicate_shared_range(
-                        &parent_state.mapper,
-                        VirtualAddress::new(start),
-                        len,
-                        attributes,
-                        || {},
-                    )
-                };
-                if mapped.is_err() {
-                    state.vmas.remove(&start);
-                    return Err(error::code::ENOMEM);
-                }
+                // A loaded image carries one whole-allocation VMA whose flags
+                // describe the initial read-write copy phase, while the live
+                // permissions are narrowed per segment in the page table (R-X
+                // text, read-only RELRO, NONE gaps). Reusing the VMA flags here
+                // would make every page writable and strip EXECUTE from the
+                // child, so derive the fork attributes from each leaf instead.
                 for addr in (start..end).step_by(PageEntry::PAGE_SIZE) {
+                    // A page with no live leaf was never mapped or was revoked
+                    // (e.g. a NONE loader gap); it owns no accessible backing
+                    // and must not reappear in the child.
+                    let Some(leaf) = parent_state.mapper.leaf_attributes(addr) else {
+                        continue;
+                    };
+                    // A writable leaf is stripped and shared here. A leaf that
+                    // is already read-only but sits in the parent's COW ledger
+                    // was shared by an earlier fork: the backing frame is still
+                    // parent+child shared, so this child needs its own ledger
+                    // entry too or its first write would fault with no way to
+                    // detach (the leaf alone cannot distinguish a fork-shared
+                    // page from a genuinely read-only RELRO/text page).
+                    let writable = leaf.contains(MemFlags::WRITE);
+                    let already_shared = parent_state.cow_pages.contains(&addr);
+                    let flags = if writable || already_shared {
+                        state
+                            .cow_pages
+                            .try_reserve(1)
+                            .map_err(|_| error::code::ENOMEM)?;
+                        state.cow_pages.push(addr);
+                        if !already_shared {
+                            parent_state
+                                .cow_pages
+                                .try_reserve(1)
+                                .map_err(|_| error::code::ENOMEM)?;
+                            parent_state.cow_pages.push(addr);
+                        }
+                        let read_only = leaf & !MemFlags::WRITE;
+                        if writable {
+                            unsafe {
+                                parent_state.mapper.reprotect_range(
+                                    VirtualAddress::new(addr),
+                                    PageEntry::PAGE_SIZE,
+                                    MemAttribute {
+                                        flags: read_only,
+                                        memory_type: MemType::Normal(CachePolicy::WriteBack),
+                                    },
+                                    flush_tlb_all_inner_shareable,
+                                )
+                            }
+                            .map_err(|_| {
+                                state.vmas.remove(&start);
+                                error::code::ENOMEM
+                            })?;
+                        }
+                        read_only
+                    } else {
+                        leaf
+                    };
+                    let attributes = MemAttribute {
+                        flags,
+                        memory_type: MemType::Normal(CachePolicy::WriteBack),
+                    };
+                    // SAFETY: this space is inactive and exclusively owned by
+                    // the caller; the destination page was just reserved and is
+                    // empty. The parent leaf was read live above.
+                    let mapped = unsafe {
+                        state.mapper.duplicate_shared_range(
+                            &parent_state.mapper,
+                            VirtualAddress::new(addr),
+                            PageEntry::PAGE_SIZE,
+                            attributes,
+                            || {},
+                        )
+                    };
+                    if mapped.is_err() {
+                        state.vmas.remove(&start);
+                        return Err(error::code::ENOMEM);
+                    }
+                    // Record each page as soon as it is shared so a later
+                    // failure releases this child's retained frames on drop.
                     state.fork_shared_pages.push(addr);
                 }
             }

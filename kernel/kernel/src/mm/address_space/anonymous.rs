@@ -1281,6 +1281,86 @@ mod tests {
     }
 
     #[test]
+    fn fork_preserves_per_segment_image_permissions() {
+        let p = PageEntry::PAGE_SIZE;
+        let parent = AddressSpace::new().unwrap();
+        let image = MemFlags::USER | MemFlags::READ | MemFlags::WRITE;
+        let text = MemFlags::USER | MemFlags::READ | MemFlags::EXECUTE;
+        let data = MemFlags::USER | MemFlags::READ | MemFlags::WRITE;
+        let end = parent.user_end();
+        let start = end - 2 * p;
+        // One whole-allocation image VMA keeps the loader's initial flags; the
+        // per-segment permissions only exist in the page table.
+        parent.load_image_range(start, 2 * p, image).unwrap();
+        parent.write_image(start, &[0xa5]).unwrap();
+        parent.protect_image(start, p, text).unwrap();
+        parent.protect_image(start + p, p, data).unwrap();
+        let child = AddressSpace::new().unwrap();
+        child.duplicate_from(&parent).unwrap();
+
+        let state = child.state.irqsave_lock();
+        let entry = state.mapper.leaf_descriptor(start).unwrap();
+        assert_eq!((entry >> 6) & 0b11, 0b11, "child text stays EL0 read-only");
+        assert_eq!(entry & (1usize << 54), 0, "child text stays executable");
+        assert!(state.mapper.translate(start).is_some());
+        // Image pages are never pages the address space owns through
+        // `anonymous_pages`, so the fork must ledger them for teardown.
+        assert!(state.fork_shared_pages.contains(&start));
+        assert!(!state.cow_pages.contains(&start));
+        drop(state);
+
+        let state = child.state.irqsave_lock();
+        let entry = state.mapper.leaf_descriptor(start + p).unwrap();
+        assert_eq!((entry >> 6) & 0b11, 0b11, "child data is EL0 read-only");
+        assert_ne!(entry & (1usize << 54), 0, "child data is not executable");
+        drop(state);
+        let state = child.state.irqsave_lock();
+        assert!(state.fork_shared_pages.contains(&(start + p)));
+        assert!(state.cow_pages.contains(&(start + p)));
+        drop(state);
+        let state = parent.state.irqsave_lock();
+        assert!(state.cow_pages.contains(&(start + p)));
+        assert!(!state.cow_pages.contains(&start));
+        // The parent's text leaf is untouched.
+        let entry = state.mapper.leaf_descriptor(start).unwrap();
+        assert_eq!((entry >> 6) & 0b11, 0b11);
+        assert_eq!(entry & (1usize << 54), 0);
+        drop(state);
+
+        // Writing the child's data page must detach it; the text page must
+        // still execute when the child runs.
+        child.write_image(start + p, &[0x3c]).unwrap();
+        let mut byte = [0];
+        child.read_image(start + p, &mut byte).unwrap();
+        assert_eq!(byte, [0x3c]);
+        parent.read_image(start + p, &mut byte).unwrap();
+        assert_eq!(byte, [0]);
+    }
+
+    #[test]
+    fn fork_does_not_resurrect_revoked_image_pages() {
+        let p = PageEntry::PAGE_SIZE;
+        let parent = AddressSpace::new().unwrap();
+        let image = MemFlags::USER | MemFlags::READ | MemFlags::WRITE;
+        let end = parent.user_end();
+        let start = end - 2 * p;
+        parent.load_image_range(start, 2 * p, image).unwrap();
+        parent.write_image(start, &[0xa5]).unwrap();
+        // Revoke the first page only; its frame stays as a retired ledger entry.
+        parent.protect_image(start, p, MemFlags::empty()).unwrap();
+        let child = AddressSpace::new().unwrap();
+        child.duplicate_from(&parent).unwrap();
+        {
+            let state = child.state.irqsave_lock();
+            assert!(state.mapper.translate(start).is_none());
+            assert!(!state.fork_shared_pages.contains(&start));
+            assert!(state.mapper.translate(start + p).is_some());
+            assert!(state.fork_shared_pages.contains(&(start + p)));
+        }
+        assert!(child.read_image(start, &mut [0]).is_err());
+    }
+
+    #[test]
     fn mprotect_write_detaches_a_retired_shared_page() {
         let p = PageEntry::PAGE_SIZE;
         let space = AddressSpace::new().unwrap();
