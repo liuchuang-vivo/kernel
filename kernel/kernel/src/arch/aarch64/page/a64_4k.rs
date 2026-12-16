@@ -162,6 +162,44 @@ impl<const LEVELS: u8> PageFormat for PageEntry<LEVELS> {
         }
         value
     }
+
+    /// Decode a live leaf descriptor into [`MemFlags`]. The encoding has no
+    /// "read-only exec" caveat: any accessible leaf implies READ, and W|X is
+    /// never representable, so a decoded mask is always a valid [`MemAttribute`].
+    fn get_attributes(entry: usize) -> Option<MemFlags> {
+        // A retired leaf (valid bit clear) retains a bare PFN; it grants nothing.
+        if !Self::is_valid(entry) {
+            return None;
+        }
+        use LEAF_PAGE::AP::Value::*;
+        let mut flags = match LEAF_PAGE::AP.read_as_enum(entry)? {
+            EL1_RW => MemFlags::READ | MemFlags::WRITE,
+            EL0_RW => MemFlags::READ | MemFlags::WRITE | MemFlags::USER,
+            EL1_RO => MemFlags::READ,
+            EL0_RO => MemFlags::READ | MemFlags::USER,
+        };
+        // The execution bit matching the mapping's context: UXN for user
+        // mappings, PXN for privileged ones.
+        let execute = if flags.contains(MemFlags::USER) {
+            match LEAF_PAGE::UXN.read_as_enum(entry)? {
+                LEAF_PAGE::UXN::Value::False => true,
+                LEAF_PAGE::UXN::Value::True => false,
+            }
+        } else {
+            match LEAF_PAGE::PXN.read_as_enum(entry)? {
+                LEAF_PAGE::PXN::Value::False => true,
+                LEAF_PAGE::PXN::Value::True => false,
+            }
+        };
+        if execute {
+            flags |= MemFlags::EXECUTE;
+        }
+        match LEAF_PAGE::NG.read_as_enum(entry)? {
+            LEAF_PAGE::NG::Value::Global => flags |= MemFlags::GLOBAL,
+            LEAF_PAGE::NG::Value::NonGlobal => {}
+        }
+        Some(flags)
+    }
     fn get_index(base: usize, level: u8) -> usize {
         assert!(level < LEVELS, "Invalid page table level");
         let shift = 12 + 9 * (LEVELS - 1 - level);

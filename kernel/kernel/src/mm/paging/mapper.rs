@@ -134,6 +134,14 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         self.leaf_entry(addr)
     }
 
+    /// Access flags of a live leaf, decoded from its descriptor. This is the
+    /// per-page authority for permission state: VMA flags are only a bounds
+    /// reservation and may be coarser than the mapped segments. Unmapped and
+    /// retired (valid bit clear) pages return `None`.
+    pub(crate) fn leaf_attributes(&self, addr: usize) -> Option<MemFlags> {
+        P::get_attributes(self.leaf_entry(addr)?)
+    }
+
     /// Translate a mapped address, including its offset within the page.
     pub fn translate(&self, addr: usize) -> Option<PhysicalAddress> {
         let frame = P::table_address(self.leaf_entry(addr)?)?;
@@ -369,6 +377,12 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
 
     /// Share already populated backing pages with another address space.
     /// The caller must make writable mappings read-only in both spaces.
+    ///
+    /// The source may have retired leaves: a page revoked by a `NONE`
+    /// reprotect still owns its frame and is shared here too, so a `fork` of a
+    /// `PROT_NONE` range keeps the parent's contents. A `NONE` target
+    /// attribute writes the bare PFN into the destination slot (a retired
+    /// leaf), matching [`Self::reprotect_range`].
     pub(crate) unsafe fn duplicate_shared_range(
         &mut self,
         src_mapper: &PageMapper<F, P>,
@@ -382,30 +396,39 @@ impl<F: FrameAllocator, P: PageFormat> PageMapper<F, P> {
         if len == 0 || (start | len) & (P::PAGE_SIZE - 1) != 0 {
             return Err("invalid shared range");
         }
+        let has_access = attributes
+            .flags
+            .intersects(MemFlags::READ | MemFlags::WRITE | MemFlags::EXECUTE);
+        if has_access {
+            Self::validate_attributes(attributes)?;
+        }
         unsafe { self.prepare_range(virt, len) }?;
+        crate::arch::mmu::publish_frame_contents();
         let mut mapped = 0;
         for va in (start..end).step_by(P::PAGE_SIZE) {
-            let phys = src_mapper.translate(va).ok_or("source page is unmapped")?;
+            // Backing is resolved without the valid bit: a source page retired
+            // by a `NONE` reprotect keeps its bare PFN and is still shareable.
+            let src_slot = src_mapper.existing_slot(va).ok_or("source page is unmapped")?;
+            let pfn = Self::recover_pfn(unsafe { src_slot.read() })
+                .ok_or("source page is unmapped")?;
+            let frame = PhysicalAddress::new(pfn);
             self.allocator
-                .retain_frame(PhysicalAddress::new(phys.into_raw() & !(P::PAGE_SIZE - 1)))
+                .retain_frame(frame)
                 .map_err(|_| "cannot retain source frame")?;
-            if unsafe {
-                self.map_range(
-                    VirtualAddress::new(va),
-                    PhysicalAddress::new(phys.into_raw() & !(P::PAGE_SIZE - 1)),
-                    P::PAGE_SIZE,
-                    attributes,
-                )
-            }
-            .is_err()
-            {
-                unsafe {
-                    self.allocator
-                        .free_frame(PhysicalAddress::new(phys.into_raw() & !(P::PAGE_SIZE - 1)))
-                        .expect("release failed shared mapping")
-                };
+            let descriptor = if has_access {
+                P::get_translate(pfn, attributes, false)
+            } else {
+                pfn
+            };
+            // `prepare_range` created the destination leaf slot; the caller
+            // owns an empty range, so a nonempty slot means a conflicting map.
+            let dst_slot = self.leaf_slot(va).expect("prepared shared range");
+            if unsafe { dst_slot.read() } != 0 {
+                unsafe { self.allocator.free_frame(frame) }
+                    .expect("release failed shared mapping");
                 break;
             }
+            unsafe { dst_slot.write_volatile(descriptor) };
             mapped += 1;
         }
         if mapped != len / P::PAGE_SIZE {

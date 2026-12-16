@@ -118,6 +118,9 @@ pub trait PageFormat {
     const PHYS_ADDR_BITS: u8;
 
     fn get_translate(base: usize, att: MemAttribute, is_block: bool) -> usize;
+    /// Decode the access flags of a live leaf descriptor. Invalid and retired
+    /// descriptors return `None`.
+    fn get_attributes(entry: usize) -> Option<MemFlags>;
     fn get_index(base: usize, level: u8) -> usize;
     /// Encode a descriptor pointing to the next page-table level.
     fn table_descriptor(base: usize) -> usize;
