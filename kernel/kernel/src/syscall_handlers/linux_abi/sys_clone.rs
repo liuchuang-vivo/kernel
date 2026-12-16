@@ -228,14 +228,6 @@ pub fn handle_context(ctx: &Context) -> usize {
     // opposite of the C wrapper's (child_tid, tls).
     map_args!(ctx.args, 3, tls, usize);
     map_args!(ctx.args, 4, child_tid, *mut c_int);
-    log::info!(
-        "clone(0x{:x}, 0x{:x}, {:?}, 0x{:x}, {:?})",
-        flags,
-        stack,
-        parent_tid,
-        tls,
-        child_tid
-    );
     do_clone(flags, stack, parent_tid, child_tid, tls) as usize
 }
 
