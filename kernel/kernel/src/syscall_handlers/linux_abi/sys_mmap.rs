@@ -216,14 +216,5 @@ pub fn handle_context(ctx: &Context) -> usize {
     map_args!(ctx.args, 3, flags, usize);
     map_args!(ctx.args, 4, fd, i32);
     map_args!(ctx.args, 5, offset, isize);
-    log::info!(
-        "mmap(0x{:x}, {}, {}, 0x{:x}, {}, {})",
-        addr,
-        length,
-        prot,
-        flags,
-        fd,
-        offset
-    );
     do_mmap(addr, length, prot, flags, fd, offset) as usize
 }
