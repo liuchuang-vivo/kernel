@@ -1279,6 +1279,7 @@ syscall_table! {
     (Mprotect, sys_mprotect),
     (Faccessat, sys_faccessat),
     (Faccessat2, sys_faccessat2),
+    (Chdir, sys_chdir),
     (Openat, sys_openat),
     (Close, sys_close),
     (Read, sys_read),

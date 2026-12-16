@@ -14,6 +14,7 @@
 
 #[cfg(all(enable_process, paging))]
 pub(super) mod sys_brk;
+pub(super) mod sys_chdir;
 pub(super) mod sys_close;
 pub(super) mod sys_faccessat;
 pub(super) mod sys_faccessat2;
