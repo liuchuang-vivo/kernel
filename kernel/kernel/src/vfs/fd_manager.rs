@@ -41,16 +41,13 @@ pub const FIRST_FD: usize = 3;
 pub struct FdManager {
     /// File descriptor table
     fds: Vec<Option<Arc<dyn FileOps>>>,
-    /// Next available file descriptor
-    next_fd: usize,
 }
 
 impl FdManager {
     /// Create new file descriptor manager
     pub fn new() -> Self {
         Self {
-            fds: vec![None; FIRST_FD + 1],
-            next_fd: FIRST_FD,
+            fds: vec![None; FIRST_FD],
         }
     }
 
@@ -66,11 +63,27 @@ impl FdManager {
         Ok(())
     }
 
-    /// Allocate new file descriptor
+    /// Allocate the lowest free descriptor.
+    ///
+    /// Linux guarantees `open()` returns the lowest unused descriptor, and a
+    /// program that closed one of 0/1/2 gets *that* number back, not a fresh
+    /// arbitrary one. Callers depend on it: busybox's init closes fd 0 and
+    /// only treats `open(tty)` as successful when it returns 0 before wiring
+    /// 0/1/2 to the new terminal.
     pub fn alloc_fd(&mut self, file: Arc<dyn FileOps>) -> c_int {
-        let fd = self.next_fd;
+        self.alloc_fd_from(0, file)
+    }
+
+    /// Allocate the lowest free descriptor >= `minfd`.
+    fn alloc_fd_from(&mut self, minfd: usize, file: Arc<dyn FileOps>) -> c_int {
+        let mut fd = minfd;
+        while fd < self.fds.len() && self.fds[fd].is_some() {
+            fd += 1;
+        }
+        if fd >= self.fds.len() {
+            self.fds.resize(fd + 1, None);
+        }
         self.fds[fd] = Some(file);
-        self.update_next_fd(fd);
         fd as c_int
     }
 
@@ -79,26 +92,12 @@ impl FdManager {
         let Some(file) = self.get_file_ops(fd) else {
             return Err(code::EBADF);
         };
-
-        let mut new_fd = minfd as usize;
-        if new_fd < FIRST_FD {
-            new_fd = FIRST_FD;
-        }
-        // find minfd
-        let len = self.fds.len();
-        while new_fd < len && self.fds[new_fd].is_some() {
-            new_fd += 1;
-        }
-        if new_fd >= len {
-            // add capacity by std Vec, so we just +1
-            self.fds.resize(new_fd + 1, None);
-        }
-
-        // do dup
+        // `F_DUPFD` without an explicit minimum (`dup()`) is "lowest free >= 0"
+        // on Linux, but every in-tree caller passes a non-negative `minfd`.
+        let minfd = minfd.max(0) as usize;
+        // Duplicate before inserting so a failed `dup` leaves the table intact.
         let file2 = file.dup(close_on_exec)?;
-        self.fds[new_fd] = Some(file2);
-        self.update_next_fd(new_fd);
-        Ok(new_fd as c_int)
+        Ok(self.alloc_fd_from(minfd, file2))
     }
 
     /// Free file descriptor
@@ -114,12 +113,9 @@ impl FdManager {
             return Err(code::EBADF);
         }
 
+        // The slot just freed is immediately available again: `alloc_fd`
+        // always scans from 0, so no cached "next" index is involved.
         self.fds[fd as usize] = None;
-        // FIXME: `next_fd` is left where it is, so a freed number is not handed
-        // out again. Linux guarantees that open/dup return the lowest available
-        // descriptor; here they keep climbing until `close_cloexec_fds` recomputes
-        // `next_fd`. Lowering it here (only for `fd >= FIRST_FD`, or `alloc_fd`
-        // would return 0/1/2) would restore that guarantee.
         Ok(())
     }
 
@@ -167,38 +163,7 @@ impl FdManager {
                 *slot = None;
             }
         }
-        // `next_fd` may now point past freed slots; recompute to the lowest
-        // free slot so subsequent `alloc_fd` reuses them.
-        self.next_fd = self
-            .fds
-            .iter()
-            .enumerate()
-            .skip(FIRST_FD)
-            .find(|(_, s)| s.is_none())
-            .map(|(i, _)| i)
-            .unwrap_or(self.fds.len());
-        if self.next_fd >= self.fds.len() {
-            self.fds.resize(self.next_fd + 1, None);
-        }
-    }
-
-    fn update_next_fd(&mut self, new_fd: usize) {
-        let fds_len = self.fds.len();
-        // First try: find free fd from new_fd+1 to end
-        let next_fd = (new_fd + 1..fds_len)
-            .find(|&fd| self.fds[fd].is_none())
-            .unwrap_or_else(|| {
-                // Second try: find free fd from start to new_fd
-                (FIRST_FD..new_fd)
-                    .find(|&fd| self.fds[fd].is_none())
-                    .unwrap_or(fds_len) // If still not found, use fds_len
-            });
-
-        // Extend array if needed
-        if next_fd >= fds_len {
-            self.fds.resize(next_fd + 1, None);
-        }
-
-        self.next_fd = next_fd;
+        // Nothing else to do: `alloc_fd` scans the table from 0 on every call,
+        // so the freed slots are reused without any cached index to maintain.
     }
 }

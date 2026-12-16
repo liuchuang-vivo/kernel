@@ -102,12 +102,7 @@ mod vfs_syscalls {
     pub fn faccessat(_dirfd: c_int, _path: *const c_char, _mode: c_int, _flags: c_int) -> c_int {
         -libc::ENOTSUP
     }
-    pub fn openat(
-        _dirfd: c_int,
-        _path: *const c_char,
-        _flags: c_int,
-        _mode: mode_t,
-    ) -> c_int {
+    pub fn openat(_dirfd: c_int, _path: *const c_char, _flags: c_int, _mode: mode_t) -> c_int {
         -libc::ENOTSUP
     }
     pub fn chdir(_path: *const c_char) -> i32 {
@@ -829,7 +824,10 @@ fn execve_impl(
             return -(libc::ENOMEM as c_long);
         };
         if new_aspace.initialize_brk(image_end).is_err() {
-            log::warn!("execve: could not initialize process break at {:#x}", image_end);
+            log::warn!(
+                "execve: could not initialize process break at {:#x}",
+                image_end
+            );
             return -(libc::ENOMEM as c_long);
         }
 

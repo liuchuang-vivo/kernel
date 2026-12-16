@@ -99,6 +99,11 @@ extern "C" fn init() {
 
     let tty0 = Tty::init(&crate::drivers::serial::TTY_SERIAL, Termios::default());
     DeviceManager::get().register_device(String::from("ttyS0"), tty0.clone());
+    for name in ["tty0", "tty1", "tty2", "tty3", "tty4"] {
+        DeviceManager::get()
+            .register_device(String::from(name), tty0.clone())
+            .expect("Failed to register tty alias");
+    }
     match console::init_console(tty0.clone()) {
         Ok(_) => {}
         Err(err) => panic!("Failed to init console: {}", crate::error::Error::from(err)),
