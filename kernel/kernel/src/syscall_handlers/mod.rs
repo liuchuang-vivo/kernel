@@ -1285,6 +1285,7 @@ syscall_table! {
     (Write, sys_write),
     (Writev, sys_writev),
     (Fstat, sys_fstat),
+    (Getpid, sys_getpid),
 }
 
 #[cfg(not(enable_syscall))]

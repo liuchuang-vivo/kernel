@@ -28,10 +28,17 @@ static LAUNCHER_ELF: &[u8] = include_bytes!(env!("LAUNCHER_ELF_PATH"));
 
 /// Spawn the first user-mode process end to end.
 ///
-/// Builds a child process under the root and prepares its user stack, then
-/// tries each path in [`ROOTFS_INIT_EXEC_PATHS`] on the rootfs. The first one
-/// that loads becomes the init process; if none loads, the embedded
-/// [`LAUNCHER_ELF`] is used instead.
+/// Attaches the init thread to the root process itself (`ROOT_PID` = 1) so
+/// init runs as pid 1 with no parent, matching the Linux convention. The root
+/// address space starts fresh (empty VMAs, `user_stack: None`, `heap_start:
+/// 0`), so the one-shot `init_user_stack` / `initialize_brk` guards are still
+/// available; the root also already has stdio and the default (root, root)
+/// cwd. `destroy_process` refuses to remove `ROOT_PID`, so the anchor stays in
+/// the table even after init exits, and `reparent_orphans_to_root` makes init
+/// the reaper of every orphan. Then tries each path in
+/// [`ROOTFS_INIT_EXEC_PATHS`] on the rootfs. The first one that loads becomes
+/// the init process; if none loads, the embedded [`LAUNCHER_ELF`] is used
+/// instead.
 ///
 /// The user table is activated while the loader maps the prepared ELF images
 /// so `write_image`, `zero_image`, and `CodeCache::synchronize`
@@ -45,14 +52,10 @@ static LAUNCHER_ELF: &[u8] = include_bytes!(env!("LAUNCHER_ELF_PATH"));
 #[cfg(all(user_mode, target_board = "qemu_virt64_aarch64", not(test)))]
 #[inline(never)]
 pub fn init_user_app() {
-    let root = ProcessManager::get().root_process();
-    let proc = match ProcessManager::get().create_process(Arc::downgrade(root)) {
-        Ok(proc) => proc,
-        Err(err) => {
-            log::warn!("init_user_app: create_process failed: {}", err);
-            return;
-        }
-    };
+    // Reuse the root process as init instead of creating a child, so the
+    // first user thread runs as pid 1 (`ROOT_PID`) rather than pid 2 from
+    // `alloc_pid`.
+    let proc = ProcessManager::get().root_process();
     let aspace = proc.address_space().clone();
 
     // Allocate backing once. Each candidate builds its frame from the loaded ELF.
@@ -73,7 +76,7 @@ pub fn init_user_app() {
             Err(_) => continue,
         };
         if spawn_user_elf(
-            &proc,
+            proc,
             &aspace,
             stack_size,
             init_name,
@@ -91,7 +94,7 @@ pub fn init_user_app() {
     {
         use crate::loader::adapters::SliceElfReader;
         spawn_user_elf(
-            &proc,
+            proc,
             &aspace,
             stack_size,
             "exec_launcher",
