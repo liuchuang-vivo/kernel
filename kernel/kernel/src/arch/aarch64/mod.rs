@@ -42,7 +42,7 @@ use core::{
     mem::offset_of,
     sync::{
         atomic,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
 };
 use cpu::{cpu_affinity, cpu_id_from_mpidr};
@@ -728,8 +728,39 @@ pub extern "C" fn local_irq_enabled() -> bool {
     DAIF.read(DAIF::I) == 0
 }
 
+// Set by `pend_switch_context` when a reschedule is requested from IRQ
+// context. IRQ handlers must not switch stacks themselves (the interrupted
+// thread's kernel stack may still carry outer ISR frames), so the flag is
+// claimed at the outermost IRQ exit; see `exception::irq_might_switch`.
+static PENDING_SWITCH_CONTEXT: [AtomicBool; blueos_kconfig::CONFIG_NUM_CORES as usize] =
+    [const { AtomicBool::new(false) }; blueos_kconfig::CONFIG_NUM_CORES as usize];
+
 #[inline]
-pub extern "C" fn pend_switch_context() {}
+pub(crate) extern "C" fn pend_switch_context() {
+    if !crate::irq::is_in_irq() {
+        // Outside IRQ context: switch through the SVC path, but only when
+        // IRQs are actually enabled.  Callers like `retire_me` hold IRQs
+        // disabled while releasing mutexes; the SVC-based switch would
+        // save/restore an IRQ-masked SPSR and leave the next thread running
+        // with interrupts permanently off (timer tick lost, scheduler hangs).
+        if local_irq_enabled() {
+            scheduler::relinquish_me();
+        }
+        return;
+    }
+    // IRQ context: defer the switch to the outermost IRQ exit.
+    let level = disable_local_irq_save();
+    PENDING_SWITCH_CONTEXT[current_cpu_id()].store(true, Ordering::Release);
+    unsafe { enable_local_irq_restore(level) };
+}
+
+#[inline]
+pub(crate) extern "C" fn claim_switch_context() -> bool {
+    let level = disable_local_irq_save();
+    let claimed = PENDING_SWITCH_CONTEXT[current_cpu_id()].swap(false, Ordering::AcqRel);
+    unsafe { enable_local_irq_restore(level) };
+    claimed
+}
 
 pub fn secondary_cpu_setup(psci_base: u32) {
     atomic::fence(Ordering::SeqCst);
