@@ -21,6 +21,9 @@ use spin::Once;
 static CONSOLE: Once<Arc<dyn Device>> = Once::new();
 
 pub fn init_console(device: Arc<dyn Device>) -> Result<(), ErrorKind> {
+    // Keep the kernel console open for the lifetime of the system. User-owned
+    // file descriptors must never disable the device used by kernel logging.
+    device.open()?;
     CONSOLE.call_once(|| device.clone());
     DeviceManager::get().register_device(String::from("console"), device.clone())
 }

@@ -19,12 +19,9 @@
 //! a failing close never leaves the descriptor behind and never has to be
 //! retried. This module only unwraps the single argument.
 //!
-//! FIXME: closing a stdio descriptor can shut down the whole UART. `/dev/console`
-//! is opened three times for fd 0/1/2, but `device.open()` runs once, when the
-//! devfs node is created, and `TmpInode::close` forwards every `close()` to
-//! `device.close()`; `Serial::close` disables the device once its owner count
-//! reaches zero and never re-enables it. Until that accounting is paired up, a
-//! user program that closes fd 1 or 2 silences all console output.
+//! Device resources are acquired by each `File::open` and released once by the
+//! file object's idempotent close/drop path. The kernel console additionally
+//! owns a permanent device reference, so closing user stdio cannot disable it.
 
 use crate::syscall_handlers::Context;
 use core::ffi::c_int;

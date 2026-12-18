@@ -208,6 +208,9 @@ pub trait InodeOps: Any + Sync + Send {
         warn!("create_symlink is not implemented");
         Err(code::EPERM)
     }
+    fn open(&self) -> Result<(), Error> {
+        Ok(())
+    }
     fn close(&self) -> Result<(), Error> {
         Ok(())
     }

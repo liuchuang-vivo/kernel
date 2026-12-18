@@ -32,6 +32,7 @@ use crate::{
     time,
     time::Tick,
 };
+use blueos_infra::no_let_underscore::IgnoreResult;
 
 pub use crate::sync::posix_mqueue;
 use alloc::boxed::Box;
@@ -862,6 +863,18 @@ fn execve_impl(
         let sp = start.sp();
 
         // --- 5. Commit: swap address space + overwrite saved context -------
+        // Device close callbacks may sleep, so detach CLOEXEC descriptors before
+        // entering the address-space commit section and release them afterwards.
+        #[cfg(enable_vfs)]
+        let cloexec_files = proc.fd_manager().irqsave_lock().take_cloexec_fds();
+        #[cfg(enable_vfs)]
+        log::info!(
+            "execve: pid={} path={} cloexec_files={}",
+            proc.pid().0,
+            path_str,
+            cloexec_files.len()
+        );
+
         let _irq = crate::support::DisableInterruptGuard::new();
         // Capture the new root PA before `new_aspace` is moved into the process.
         let new_aspace_root = new_aspace.root_address();
@@ -869,11 +882,12 @@ fn execve_impl(
 
         let frame = arch::Context::current_el0_svc_frame();
         unsafe { &mut *frame }.replace_current_user_image(pc, sp);
+        drop(_irq);
 
         // --- 6. Close close-on-exec file descriptors -----------------------
         #[cfg(enable_vfs)]
-        {
-            proc.fd_manager().irqsave_lock().close_cloexec_fds();
+        for file in cloexec_files {
+            file.close().ignore_result();
         }
 
         // Keep the startup mappings live until address-space ownership is available.

@@ -441,8 +441,6 @@ impl InodeOps for TmpInode {
             return Err(code::EEXIST);
         }
 
-        device.open()?;
-
         let ino = self.fs.upgrade().unwrap().alloc_inode_no();
         let inode = TmpInode::new_device(&self.fs, ino, mode, 0, 0, device);
         dir.insert(name, &inode);
@@ -501,17 +499,26 @@ impl InodeOps for TmpInode {
         Ok(0)
     }
 
+    fn open(&self) -> Result<(), Error> {
+        let device = {
+            let inner = self.inner.read();
+            inner.as_device().cloned()
+        };
+        if let Some(device) = device {
+            let result = device.open().map_err(Error::from);
+            result?;
+        }
+        Ok(())
+    }
+
     fn close(&self) -> Result<(), Error> {
-        let inner = self.inner.read();
-        if let Some(device) = inner.as_device() {
-            // FIXME: `device.open()` is called once, when the node is created,
-            // while this forwards every close. `Serial::close` disables the
-            // device when its owner count reaches zero, so closing the last
-            // descriptor of a console node shuts the UART down for good. Pair
-            // the two up (an `InodeOps::open` hook in `File::new`/`File::dup`,
-            // or stop forwarding closes for devices) before user programs are
-            // allowed to close their stdio.
-            device.close()?;
+        let device = {
+            let inner = self.inner.read();
+            inner.as_device().cloned()
+        };
+        if let Some(device) = device {
+            let result = device.close().map_err(Error::from);
+            result?;
         }
         Ok(())
     }

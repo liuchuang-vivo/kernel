@@ -29,6 +29,8 @@ use alloc::{
     collections::BTreeMap,
     sync::{Arc, Weak},
 };
+#[cfg(enable_vfs)]
+use blueos_infra::no_let_underscore::IgnoreResult;
 use core::sync::atomic::{AtomicU32, Ordering};
 use spin::Once;
 
@@ -161,6 +163,13 @@ impl ProcessManager {
             reparent_orphans_to_root(&self.root, p);
         }
         p.become_dead();
+        #[cfg(enable_vfs)]
+        {
+            let files = p.fd_manager.irqsave_lock().take_all_fds();
+            for file in files {
+                file.close().ignore_result();
+            }
+        }
         removed
     }
 

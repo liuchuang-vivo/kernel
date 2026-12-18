@@ -500,13 +500,16 @@ impl Serial {
 
     pub fn open(&self, config: UartConfig) -> Result<(), ErrorKind> {
         let _lock = self.critical_section_guard.irqsave_lock();
-        self.dev
-            .configure(&config)
-            .map_err(|_| ErrorKind::InvalidData)?;
-        self.dev.enable();
-        self.dev.clear_interrupt(InterruptType::All);
-        self.dev.enable_interrupt(InterruptType::Rx);
-        self.owner_cnts.set(self.owner_cnts.get() + 1);
+        let owners = self.owner_cnts.get();
+        if owners == 0 {
+            self.dev
+                .configure(&config)
+                .map_err(|_| ErrorKind::InvalidData)?;
+            self.dev.enable();
+            self.dev.clear_interrupt(InterruptType::All);
+            self.dev.enable_interrupt(InterruptType::Rx);
+        }
+        self.owner_cnts.set(owners + 1);
 
         Ok(())
     }

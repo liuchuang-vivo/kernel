@@ -13,9 +13,80 @@
 // limitations under the License.
 
 use super::*;
-use crate::devices::DeviceId;
+use crate::{
+    devices::DeviceId,
+    vfs::{
+        dcache::Dcache,
+        file::{AccessMode, File, FileOps, OpenFlags},
+    },
+};
 use blueos_test_macro::test;
+use core::sync::atomic::{AtomicI32, Ordering};
 use embedded_io::ErrorKind;
+
+struct CountingDevice {
+    owners: AtomicI32,
+    opens: AtomicUsize,
+    closes: AtomicUsize,
+}
+
+impl Drop for CountingDevice {
+    fn drop(&mut self) {
+        self.assert_balanced();
+    }
+}
+
+impl CountingDevice {
+    fn new() -> Self {
+        Self {
+            owners: AtomicI32::new(0),
+            opens: AtomicUsize::new(0),
+            closes: AtomicUsize::new(0),
+        }
+    }
+
+    fn assert_balanced(&self) {
+        assert_eq!(self.owners.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            self.opens.load(Ordering::Relaxed),
+            self.closes.load(Ordering::Relaxed)
+        );
+    }
+}
+
+impl Device for CountingDevice {
+    fn name(&self) -> String {
+        String::from("tmpfs-counting-device")
+    }
+
+    fn class(&self) -> DeviceClass {
+        DeviceClass::Char
+    }
+
+    fn id(&self) -> DeviceId {
+        DeviceId::new(0, 0)
+    }
+
+    fn open(&self) -> Result<(), ErrorKind> {
+        self.opens.fetch_add(1, Ordering::Relaxed);
+        self.owners.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn close(&self) -> Result<(), ErrorKind> {
+        self.closes.fetch_add(1, Ordering::Relaxed);
+        assert!(self.owners.fetch_sub(1, Ordering::Relaxed) > 0);
+        Ok(())
+    }
+
+    fn read(&self, _pos: u64, _buf: &mut [u8], _nonblock: bool) -> Result<usize, ErrorKind> {
+        Ok(0)
+    }
+
+    fn write(&self, _pos: u64, buf: &[u8], _nonblock: bool) -> Result<usize, ErrorKind> {
+        Ok(buf.len())
+    }
+}
 
 struct LockCheckingDevice {
     inode: RwLock<Weak<TmpInode>>,
@@ -115,6 +186,98 @@ fn tmpfs_device_io_preserves_errors() {
     let inode = device_inode(true, true);
     assert_eq!(inode.read_at(37, &mut [0; 4], true), Err(code::EINTR));
     assert_eq!(inode.write_at(37, b"out", true), Err(code::EINTR));
+}
+
+#[test]
+fn device_node_creation_does_not_open_device() {
+    let fs = TmpFileSystem::new();
+    let device = Arc::new(CountingDevice::new());
+    fs.root_inode()
+        .create_device(
+            "console",
+            InodeMode::from(0o666),
+            device.clone() as Arc<dyn Device>,
+        )
+        .unwrap();
+    assert_eq!(device.opens.load(Ordering::Relaxed), 0);
+    assert_eq!(device.owners.load(Ordering::Relaxed), 0);
+    device.assert_balanced();
+}
+
+#[test]
+fn device_file_open_close_and_dup_are_paired() {
+    let fs = TmpFileSystem::new();
+    let device = Arc::new(CountingDevice::new());
+    let inode = fs
+        .root_inode()
+        .create_device(
+            "console",
+            InodeMode::from(0o666),
+            device.clone() as Arc<dyn Device>,
+        )
+        .unwrap();
+    let dcache = Dcache::new_root(inode.clone());
+
+    let file = Arc::new(File::new(dcache.clone(), AccessMode::O_RDWR, OpenFlags::empty()).unwrap());
+    assert_eq!(device.owners.load(Ordering::Relaxed), 1);
+
+    // An extra Arc is an fd-table reference, not another device open.
+    let shared = file.clone();
+    shared.close().unwrap();
+    shared.close().unwrap();
+    assert_eq!(device.owners.load(Ordering::Relaxed), 0);
+    assert_eq!(device.closes.load(Ordering::Relaxed), 1);
+    drop(shared);
+    drop(file);
+    assert_eq!(device.closes.load(Ordering::Relaxed), 1);
+
+    let file = Arc::new(File::new(dcache, AccessMode::O_RDWR, OpenFlags::empty()).unwrap());
+    let duplicate = file.dup(false).unwrap();
+    assert_eq!(device.owners.load(Ordering::Relaxed), 2);
+    file.close().unwrap();
+    assert_eq!(device.owners.load(Ordering::Relaxed), 1);
+    drop(file);
+    assert_eq!(device.owners.load(Ordering::Relaxed), 1);
+    duplicate.close().unwrap();
+    assert_eq!(device.owners.load(Ordering::Relaxed), 0);
+    drop(duplicate);
+    assert_eq!(device.closes.load(Ordering::Relaxed), 3);
+    device.assert_balanced();
+
+    let file = File::new(
+        Dcache::new_root(inode),
+        AccessMode::O_RDWR,
+        OpenFlags::O_CLOEXEC,
+    )
+    .unwrap();
+    let duplicate = file.dup(false).unwrap();
+    assert!(!duplicate.flags().contains(OpenFlags::O_CLOEXEC));
+    let duplicate = file.dup(true).unwrap();
+    assert!(duplicate.flags().contains(OpenFlags::O_CLOEXEC));
+}
+
+#[test]
+fn device_file_drop_releases_an_unclosed_open() {
+    let fs = TmpFileSystem::new();
+    let device = Arc::new(CountingDevice::new());
+    let inode = fs
+        .root_inode()
+        .create_device(
+            "console",
+            InodeMode::from(0o666),
+            device.clone() as Arc<dyn Device>,
+        )
+        .unwrap();
+    let file = File::new(
+        Dcache::new_root(inode),
+        AccessMode::O_RDWR,
+        OpenFlags::empty(),
+    )
+    .unwrap();
+    assert_eq!(device.owners.load(Ordering::Relaxed), 1);
+    drop(file);
+    assert_eq!(device.owners.load(Ordering::Relaxed), 0);
+    device.assert_balanced();
 }
 
 #[test]

@@ -18,7 +18,7 @@ use crate::{
     error::{code, Error},
     vfs::{
         dcache::Dcache,
-        file::{FileOps, OpenFlags},
+        file::{AccessMode, FileOps, OpenFlags},
         path,
     },
 };
@@ -65,11 +65,7 @@ impl FdManager {
 
     /// Allocate the lowest free descriptor.
     ///
-    /// Linux guarantees `open()` returns the lowest unused descriptor, and a
-    /// program that closed one of 0/1/2 gets *that* number back, not a fresh
-    /// arbitrary one. Callers depend on it: busybox's init closes fd 0 and
-    /// only treats `open(tty)` as successful when it returns 0 before wiring
-    /// 0/1/2 to the new terminal.
+    /// Linux guarantees `open()` returns the lowest unused descriptor.
     pub fn alloc_fd(&mut self, file: Arc<dyn FileOps>) -> c_int {
         self.alloc_fd_from(0, file)
     }
@@ -87,38 +83,45 @@ impl FdManager {
         fd as c_int
     }
 
-    /// Duplicate file descriptor
-    pub fn dup_fd(&mut self, fd: c_int, minfd: c_int, close_on_exec: bool) -> Result<c_int, Error> {
+    /// Prepare a duplicate file object without invoking device callbacks while
+    /// the descriptor table is locked. The caller commits it with `install_dup`.
+    pub fn dup_file(
+        &self,
+        fd: c_int,
+        close_on_exec: bool,
+    ) -> Result<(AccessMode, OpenFlags, Arc<Dcache>), Error> {
         let Some(file) = self.get_file_ops(fd) else {
             return Err(code::EBADF);
         };
-        // `F_DUPFD` without an explicit minimum (`dup()`) is "lowest free >= 0"
-        // on Linux, but every in-tree caller passes a non-negative `minfd`.
-        let minfd = minfd.max(0) as usize;
-        // Duplicate before inserting so a failed `dup` leaves the table intact.
-        let file2 = file.dup(close_on_exec)?;
-        Ok(self.alloc_fd_from(minfd, file2))
+        let mut flags = file.flags();
+        flags.set(OpenFlags::O_CLOEXEC, close_on_exec);
+        let dcache = file.dcache().ok_or(code::EBADF)?;
+        Ok((file.access_mode(), flags, dcache))
     }
 
-    /// Duplicate `oldfd` into exactly `newfd` for `dup3`, replacing an open
-    /// target. Returns the old target for closing outside the table lock.
-    pub fn dup3_fd(
+    /// Install a file object opened by `File::new` after `dup_file`.
+    pub fn install_dup(
         &mut self,
-        oldfd: c_int,
+        minfd: usize,
+        file: Arc<dyn FileOps>,
+    ) -> (c_int, Option<Arc<dyn FileOps>>) {
+        let fd = self.alloc_fd_from(minfd, file);
+        (fd, None)
+    }
+
+    /// Duplicate `oldfd` into exactly `newfd`, returning the replaced target.
+    pub fn install_dup_at(
+        &mut self,
         newfd: c_int,
-        close_on_exec: bool,
-    ) -> Result<Option<Arc<dyn FileOps>>, Error> {
-        let Some(file) = self.get_file_ops(oldfd) else {
-            return Err(code::EBADF);
-        };
-        // Duplicate first so a failure leaves the original target intact.
-        let file2 = file.dup(close_on_exec)?;
+        file: Arc<dyn FileOps>,
+    ) -> (c_int, Option<Arc<dyn FileOps>>) {
         if self.is_valid_fd(newfd) {
-            Ok(self.fds[newfd as usize].replace(file2))
+            let replaced = self.fds[newfd as usize].replace(file);
+            (newfd, replaced)
         } else {
-            let fd = self.alloc_fd_from(newfd as usize, file2);
+            let fd = self.alloc_fd_from(newfd as usize, file);
             debug_assert_eq!(fd, newfd);
-            Ok(None)
+            (fd, None)
         }
     }
 
@@ -172,20 +175,22 @@ impl FdManager {
         self.fds.iter().filter(|fd| fd.is_some()).count()
     }
 
-    /// Close every file descriptor marked `FD_CLOEXEC` (`O_CLOEXEC`).
-    pub fn close_cloexec_fds(&mut self) {
+    /// Remove every file descriptor marked `FD_CLOEXEC` (`O_CLOEXEC`).
+    /// Callers close the returned files after releasing the descriptor-table lock.
+    pub fn take_cloexec_fds(&mut self) -> Vec<Arc<dyn FileOps>> {
+        let mut files = Vec::new();
         for slot in self.fds.iter_mut() {
             if let Some(ops) = slot.as_ref()
-                && ops
-                    .flags()
-                    .contains(OpenFlags::O_CLOEXEC)
-                    .then(|| ops.close())
-                    .is_some()
+                && ops.flags().contains(OpenFlags::O_CLOEXEC)
             {
-                *slot = None;
+                files.push(slot.take().unwrap());
             }
         }
-        // Nothing else to do: `alloc_fd` scans the table from 0 on every call,
-        // so the freed slots are reused without any cached index to maintain.
+        files
+    }
+
+    /// Detach every descriptor before its files are closed outside the table lock.
+    pub fn take_all_fds(&mut self) -> Vec<Arc<dyn FileOps>> {
+        self.fds.iter_mut().filter_map(Option::take).collect()
     }
 }

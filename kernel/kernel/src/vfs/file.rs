@@ -24,9 +24,10 @@ use crate::{
     },
 };
 use alloc::sync::Arc;
+use blueos_infra::no_let_underscore::IgnoreResult;
 use core::{
     any::Any,
-    sync::atomic::{AtomicI32, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, Ordering},
     time::Duration,
 };
 use log::warn;
@@ -185,6 +186,10 @@ pub trait FileOps: Send + Sync + Any {
     fn flags(&self) -> OpenFlags;
     fn set_flags(&self, flags: OpenFlags);
 
+    fn access_mode(&self) -> AccessMode {
+        AccessMode::from(self.flags().bits())
+    }
+
     fn dcache(&self) -> Option<Arc<Dcache>> {
         None
     }
@@ -196,6 +201,7 @@ pub struct File {
     dcache: Arc<Dcache>,
     open_flags: AtomicI32,
     offset: Mutex<usize>, // also lock for read/ write
+    released: AtomicBool,
 }
 
 impl File {
@@ -215,11 +221,13 @@ impl File {
         if access_mode.is_writable() && inode.type_() == InodeFileType::Directory {
             return Err(code::EISDIR);
         }
+        inode.open()?;
 
         Ok(Self {
             dcache,
             open_flags: AtomicI32::new(access_mode as i32 | flags.bits()),
             offset: Mutex::new(0),
+            released: AtomicBool::new(false),
         })
     }
 
@@ -366,6 +374,9 @@ impl FileOps for File {
     }
 
     fn close(&self) -> Result<(), Error> {
+        if self.released.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
         self.dcache.inode().close()
     }
 
@@ -381,7 +392,7 @@ impl FileOps for File {
         let flags = if close_on_exec {
             flags | OpenFlags::O_CLOEXEC
         } else {
-            flags
+            flags & !OpenFlags::O_CLOEXEC
         };
         Ok(Arc::new(File::new(
             self.dcache(),
@@ -403,6 +414,10 @@ impl FileOps for File {
         self.set_open_flags(flags);
     }
 
+    fn access_mode(&self) -> AccessMode {
+        File::access_mode(self)
+    }
+
     fn dcache(&self) -> Option<Arc<Dcache>> {
         Some(self.dcache.clone())
     }
@@ -411,5 +426,13 @@ impl FileOps for File {
 impl dyn FileOps {
     pub fn downcast_ref<T: FileOps>(&self) -> Option<&T> {
         (self as &dyn Any).downcast_ref::<T>()
+    }
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        if !self.released.swap(true, Ordering::AcqRel) {
+            self.dcache.inode().close().ignore_result();
+        }
     }
 }

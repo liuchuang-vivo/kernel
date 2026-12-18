@@ -338,11 +338,25 @@ pub fn ftruncate(fd: i32, length: libc::off_t) -> c_int {
 
 /// Duplicate `fd` into the lowest available descriptor.
 pub fn dup(fd: c_int) -> c_int {
+    dup_at_least(fd, 0, false)
+}
+
+fn dup_at_least(fd: c_int, minfd: c_int, close_on_exec: bool) -> c_int {
+    let (access_mode, flags, dcache) = {
+        current_fd!(fd_manager, err: -libc::EBADF);
+        match fd_manager.dup_file(fd, close_on_exec) {
+            Ok(spec) => spec,
+            Err(err) => return err.to_errno(),
+        }
+    };
+    let file = match File::new(dcache, access_mode, flags) {
+        Ok(file) => Arc::new(file),
+        Err(err) => return err.to_errno(),
+    };
     current_fd!(mut fd_manager, err: -libc::EBADF);
-    match fd_manager.dup_fd(fd, 0, false) {
-        Ok(newfd) => newfd,
-        Err(err) => err.to_errno(),
-    }
+    let (newfd, replaced) = fd_manager.install_dup(minfd.max(0) as usize, file);
+    debug_assert!(replaced.is_none());
+    newfd
 }
 
 /// Duplicate `oldfd` into exactly `newfd`, replacing it if it is already open.
@@ -370,12 +384,22 @@ pub fn dup3(oldfd: c_int, newfd: c_int, flags: c_int) -> c_int {
         return -libc::EBADF;
     }
 
-    let replaced = {
-        current_fd!(mut fd_manager, err: -libc::EBADF);
-        match fd_manager.dup3_fd(oldfd, newfd, flags & libc::O_CLOEXEC != 0) {
-            Ok(replaced) => replaced,
+    let close_on_exec = flags & libc::O_CLOEXEC != 0;
+    let (access_mode, open_flags, dcache) = {
+        current_fd!(fd_manager, err: -libc::EBADF);
+        match fd_manager.dup_file(oldfd, close_on_exec) {
+            Ok(spec) => spec,
             Err(err) => return err.to_errno(),
         }
+    };
+    let file = match File::new(dcache, access_mode, open_flags) {
+        Ok(file) => Arc::new(file),
+        Err(err) => return err.to_errno(),
+    };
+    let replaced = {
+        current_fd!(mut fd_manager, err: -libc::EBADF);
+        let (_, replaced) = fd_manager.install_dup_at(newfd, file);
+        replaced
     };
 
     if let Some(file) = replaced {
@@ -389,22 +413,8 @@ pub fn fcntl(fd: i32, cmd: c_int, args: usize) -> c_int {
     const FD_CLOEXEC: c_int = 1;
 
     match cmd {
-        libc::F_DUPFD => {
-            current_fd!(mut fd_manager, err: -libc::EBADF);
-            let new_fd = match fd_manager.dup_fd(fd, args as c_int, false) {
-                Ok(fd) => fd,
-                Err(err) => return err.to_errno(),
-            };
-            new_fd as c_int
-        }
-        libc::F_DUPFD_CLOEXEC => {
-            current_fd!(mut fd_manager, err: -libc::EBADF);
-            let new_fd = match fd_manager.dup_fd(fd, args as c_int, true) {
-                Ok(fd) => fd,
-                Err(err) => return err.to_errno(),
-            };
-            new_fd as c_int
-        }
+        libc::F_DUPFD => dup_at_least(fd, args as c_int, false),
+        libc::F_DUPFD_CLOEXEC => dup_at_least(fd, args as c_int, true),
         libc::F_GETFD => {
             current_fd!(fd_manager, err: -libc::EBADF);
             let fd_entry = match fd_manager.get_file_ops(fd) {
