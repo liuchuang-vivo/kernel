@@ -23,6 +23,7 @@ pub(super) use sys_dup::{dup, dup3};
 pub(super) mod sys_execve;
 pub(super) mod sys_faccessat;
 pub(super) mod sys_faccessat2;
+pub(super) mod sys_fcntl;
 #[cfg(all(enable_process, paging))]
 pub(super) mod sys_fstat;
 #[cfg(all(enable_process, paging))]

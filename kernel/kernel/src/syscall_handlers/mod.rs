@@ -1299,6 +1299,7 @@ syscall_table! {
     (Mprotect, sys_mprotect),
     (Faccessat, sys_faccessat),
     (Faccessat2, sys_faccessat2),
+    (Fcntl, sys_fcntl),
     (Chdir, sys_chdir),
     (Clone, sys_clone),
     (Execve, sys_execve),
