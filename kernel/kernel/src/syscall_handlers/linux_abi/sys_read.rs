@@ -74,16 +74,28 @@ pub fn do_read(fd: c_int, buf: *mut c_void, count: usize) -> isize {
         let len = chunk.min(want - done);
         match file.read(&mut bounce[..len]) {
             Ok(0) => break,
-            Ok(read) => match aspace.copy_to_user(destination + done, &bounce[..read]) {
-                Ok(delivered) => done += delivered,
-                Err(_) => {
-                    return if done > 0 {
-                        done as isize
-                    } else {
-                        -(libc::EFAULT as isize)
-                    };
+            Ok(read) => {
+                match aspace.copy_to_user(destination + done, &bounce[..read]) {
+                    Ok(delivered) => {
+                        done += delivered;
+                        // A short read means the backend has no more bytes ready
+                        // (EOF, or a character device such as a TTY that returns
+                        // one committed line). Do not issue another backend read:
+                        // it would block this syscall waiting for more input
+                        // instead of returning the bytes already obtained.
+                        if read < len || delivered < read {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        return if done > 0 {
+                            done as isize
+                        } else {
+                            -(libc::EFAULT as isize)
+                        };
+                    }
                 }
-            },
+            }
             Err(error) => {
                 return if done > 0 {
                     done as isize

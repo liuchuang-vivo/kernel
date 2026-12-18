@@ -178,58 +178,64 @@ impl Device for Tty {
             return Ok(0);
         }
 
-        let mut line_buf = self.line_buf.lock();
         let termios = *self.termios.lock();
         let map_crlf = termios.iflag.contains(Iflags::ICRNL);
         // Reserve one byte for '\n' on line commit in canonical input path.
-        let line_capacity = line_buf.len().saturating_sub(1);
+        let line_capacity = self.line_buf.lock().len().saturating_sub(1);
         let erase_char = termios.cc[CcIndex::Verase as usize];
         let kill_char = termios.cc[CcIndex::Vkill as usize];
 
-        if let Some(drained) = self.try_drain_committed_line(&mut line_buf[..], buf) {
-            return Ok(drained);
-        }
+        {
+            let mut line_buf = self.line_buf.lock();
+            if let Some(drained) = self.try_drain_committed_line(&mut line_buf[..], buf) {
+                return Ok(drained);
+            }
 
-        // handle special characters
-        if let Some(key) = &*self.spec_key.lock() {
-            let history_cursor = self.history_cursor.load(Ordering::Relaxed);
-            match key {
-                SpecKey::Up => {
-                    if history_cursor < self.history.lock().len()
-                        && let Some(hist_cmd) = self.get_history(history_cursor)
-                    {
-                        line_buf[..hist_cmd.len()].copy_from_slice(hist_cmd.as_bytes());
-                        self.cursor.store(hist_cmd.len(), Ordering::Relaxed);
-                        self.dev.send_bytes(hist_cmd.as_bytes(), false)?;
-                        self.history_cursor
-                            .store(history_cursor + 1, Ordering::Relaxed);
-                    }
-                }
-                SpecKey::Down => {
-                    if history_cursor != 0 {
-                        if let Some(hist_cmd) = self.get_history(history_cursor - 1) {
+            // handle special characters
+            if let Some(key) = &*self.spec_key.lock() {
+                let history_cursor = self.history_cursor.load(Ordering::Relaxed);
+                match key {
+                    SpecKey::Up => {
+                        if history_cursor < self.history.lock().len()
+                            && let Some(hist_cmd) = self.get_history(history_cursor)
+                        {
                             line_buf[..hist_cmd.len()].copy_from_slice(hist_cmd.as_bytes());
                             self.cursor.store(hist_cmd.len(), Ordering::Relaxed);
                             self.dev.send_bytes(hist_cmd.as_bytes(), false)?;
+                            self.history_cursor
+                                .store(history_cursor + 1, Ordering::Relaxed);
                         }
-                        self.history_cursor
-                            .store(history_cursor - 1, Ordering::Relaxed);
-                    } else {
-                        line_buf.fill(0);
-                        self.cursor.store(0, Ordering::Relaxed);
-                        self.history_cursor.store(0, Ordering::Relaxed);
+                    }
+                    SpecKey::Down => {
+                        if history_cursor != 0 {
+                            if let Some(hist_cmd) = self.get_history(history_cursor - 1) {
+                                line_buf[..hist_cmd.len()].copy_from_slice(hist_cmd.as_bytes());
+                                self.cursor.store(hist_cmd.len(), Ordering::Relaxed);
+                                self.dev.send_bytes(hist_cmd.as_bytes(), false)?;
+                            }
+                            self.history_cursor
+                                .store(history_cursor - 1, Ordering::Relaxed);
+                        } else {
+                            line_buf.fill(0);
+                            self.cursor.store(0, Ordering::Relaxed);
+                            self.history_cursor.store(0, Ordering::Relaxed);
+                        }
                     }
                 }
             }
+            *self.spec_key.lock() = None;
         }
-        *self.spec_key.lock() = None;
         // normal character
         loop {
             let mut temp_buf = [0u8; 512];
+            // Do not hold `line_buf` while blocking on serial input: this Tty is
+            // shared by multiple descriptors/readers, and holding the spinlock
+            // across the blocking read stalls every other reader on that lock.
             let nbytes = self.dev.read_bytes(&mut temp_buf, is_nonblocking)?;
             if nbytes == 0 && is_nonblocking {
                 return Ok(0);
             }
+            let mut line_buf = self.line_buf.lock();
             let mut i = 0;
             while i < nbytes {
                 let ch = temp_buf[i];
