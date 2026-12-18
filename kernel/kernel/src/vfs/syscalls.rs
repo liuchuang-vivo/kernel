@@ -336,6 +336,54 @@ pub fn ftruncate(fd: i32, length: libc::off_t) -> c_int {
     }
 }
 
+/// Duplicate `fd` into the lowest available descriptor.
+pub fn dup(fd: c_int) -> c_int {
+    current_fd!(mut fd_manager, err: -libc::EBADF);
+    match fd_manager.dup_fd(fd, 0, false) {
+        Ok(newfd) => newfd,
+        Err(err) => err.to_errno(),
+    }
+}
+
+/// Duplicate `oldfd` into exactly `newfd`, replacing it if it is already open.
+pub fn dup2(oldfd: c_int, newfd: c_int) -> c_int {
+    if oldfd == newfd {
+        let valid = {
+            current_fd!(fd_manager, err: -libc::EBADF);
+            fd_manager.is_valid_fd(oldfd)
+        };
+        return if valid { newfd } else { -libc::EBADF };
+    }
+    dup3(oldfd, newfd, 0)
+}
+
+/// Linux `dup3`, also used by libc to implement `dup2` on aarch64/riscv64.
+pub fn dup3(oldfd: c_int, newfd: c_int, flags: c_int) -> c_int {
+    if flags & !libc::O_CLOEXEC != 0 {
+        return -libc::EINVAL;
+    }
+    // Unlike POSIX dup2, Linux dup3 rejects the same descriptors.
+    if oldfd == newfd {
+        return -libc::EINVAL;
+    }
+    if newfd < 0 {
+        return -libc::EBADF;
+    }
+
+    let replaced = {
+        current_fd!(mut fd_manager, err: -libc::EBADF);
+        match fd_manager.dup3_fd(oldfd, newfd, flags & libc::O_CLOEXEC != 0) {
+            Ok(replaced) => replaced,
+            Err(err) => return err.to_errno(),
+        }
+    };
+
+    if let Some(file) = replaced {
+        file.close().ignore_result();
+    }
+    newfd
+}
+
 pub fn fcntl(fd: i32, cmd: c_int, args: usize) -> c_int {
     debug!("fcntl: fd = {}, cmd = {}, args = {}", fd, cmd, args);
     const FD_CLOEXEC: c_int = 1;
@@ -1332,6 +1380,64 @@ mod tests {
         // Test unsupported command
         let result = fcntl(0, 999, 0);
         assert_eq!(result, code::ENOSYS.to_errno());
+    }
+
+    #[test]
+    fn test_dup_and_dup2() {
+        assert_eq!(mkdir(TEST_DIR, 0o755), code::EOK.to_errno());
+        let path = c"/test/dup.txt".as_ptr() as *const c_char;
+        let fd = open(path, libc::O_CREAT | libc::O_WRONLY, 0o644);
+        assert!(fd >= 0);
+        assert_eq!(write(fd, b"dup".as_ptr(), 3), 3);
+        assert_eq!(close(fd), code::EOK.to_errno());
+
+        let fd = open(path, libc::O_RDONLY, 0);
+        assert!(fd >= 0);
+        let duplicated = dup(fd);
+        assert!(duplicated >= 0);
+        assert_ne!(duplicated, fd);
+
+        let mut first = [0u8; 1];
+        assert_eq!(read(duplicated, first.as_mut_ptr(), 1), 1);
+        assert_eq!(&first, b"d");
+        assert_eq!(close(duplicated), code::EOK.to_errno());
+
+        let target = open(path, libc::O_RDONLY, 0);
+        assert!(target >= 0);
+        assert_eq!(dup2(fd, target), target);
+        let mut replaced = [0u8; 3];
+        assert_eq!(read(target, replaced.as_mut_ptr(), 3), 3);
+        assert_eq!(&replaced, b"dup");
+        assert_eq!(dup2(fd, fd), fd);
+        assert_eq!(dup2(-1, fd), code::EBADF.to_errno());
+        assert_eq!(dup2(fd, -1), code::EBADF.to_errno());
+
+        assert_eq!(dup3(fd, target, 0), target);
+        assert_eq!(dup3(fd, fd, 0), code::EINVAL.to_errno());
+        assert_eq!(dup3(fd, target, 1), code::EINVAL.to_errno());
+        assert_eq!(fcntl(target, libc::F_GETFD, 0), 0);
+        assert_eq!(close(target), code::EOK.to_errno());
+        assert_eq!(close(fd), code::EOK.to_errno());
+        assert_eq!(unlink(path), code::EOK.to_errno());
+        assert_eq!(rmdir(TEST_DIR), code::EOK.to_errno());
+    }
+
+    #[test]
+    fn test_dup_cloexec() {
+        assert_eq!(mkdir(TEST_DIR, 0o755), code::EOK.to_errno());
+        let path = c"/test/dup-cloexec.txt".as_ptr() as *const c_char;
+        let fd = open(path, libc::O_CREAT | libc::O_RDONLY, 0o644);
+        assert!(fd >= 0);
+        let duplicated = dup3(fd, 20, libc::O_CLOEXEC);
+        assert_eq!(duplicated, 20);
+        assert_eq!(fcntl(duplicated, libc::F_GETFD, 0), 1);
+        assert_eq!(dup(fd), fd + 1);
+        assert_eq!(fcntl(fd + 1, libc::F_GETFD, 0), 0);
+        assert_eq!(close(fd + 1), code::EOK.to_errno());
+        assert_eq!(close(duplicated), code::EOK.to_errno());
+        assert_eq!(close(fd), code::EOK.to_errno());
+        assert_eq!(unlink(path), code::EOK.to_errno());
+        assert_eq!(rmdir(TEST_DIR), code::EOK.to_errno());
     }
 
     #[test]

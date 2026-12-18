@@ -18,6 +18,8 @@ pub(super) mod sys_chdir;
 #[cfg(all(enable_process, paging))]
 pub(super) mod sys_clone;
 pub(super) mod sys_close;
+pub(super) mod sys_dup;
+pub(super) use sys_dup::{dup, dup3};
 pub(super) mod sys_execve;
 pub(super) mod sys_faccessat;
 pub(super) mod sys_faccessat2;

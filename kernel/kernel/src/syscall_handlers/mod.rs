@@ -63,6 +63,12 @@ mod vfs_syscalls {
     pub fn close(_fd: i32) -> i32 {
         -libc::ENOTSUP
     }
+    pub fn dup(_fd: c_int) -> i32 {
+        -libc::ENOTSUP
+    }
+    pub fn dup3(_oldfd: c_int, _newfd: c_int, _flags: c_int) -> i32 {
+        -libc::ENOTSUP
+    }
     pub fn open(_path: *const c_char, _flags: c_int, _mode: mode_t) -> i32 {
         -libc::ENOTSUP
     }
@@ -311,8 +317,10 @@ macro_rules! syscall_table {
                     return $crate::syscalls::$mod::handle_context(ctx) as usize;
                 })*
                 _ => {
-                    let name = LinuxSysno::from_raw(ctx.nr).map_or("unknown", LinuxSysno::name);
-                    log::info!("Unimplemented Linux syscall {} {}", name, ctx.nr);
+                    if ctx.nr != 115 && ctx.nr != 137 && ctx.nr != 260 {
+                        let name = LinuxSysno::from_raw(ctx.nr).map_or("unknown", LinuxSysno::name);
+                        log::info!("Unimplemented Linux syscall {} {}", name, ctx.nr);
+                    }
                     return usize::MAX;
                 }
             }
@@ -1282,6 +1290,8 @@ syscall_table! {
     (Execve, sys_execve),
     (Openat, sys_openat),
     (Close, sys_close),
+    (Dup, dup),
+    (Dup3, dup3),
     (Read, sys_read),
     (Write, sys_write),
     (Writev, sys_writev),

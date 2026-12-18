@@ -100,6 +100,28 @@ impl FdManager {
         Ok(self.alloc_fd_from(minfd, file2))
     }
 
+    /// Duplicate `oldfd` into exactly `newfd` for `dup3`, replacing an open
+    /// target. Returns the old target for closing outside the table lock.
+    pub fn dup3_fd(
+        &mut self,
+        oldfd: c_int,
+        newfd: c_int,
+        close_on_exec: bool,
+    ) -> Result<Option<Arc<dyn FileOps>>, Error> {
+        let Some(file) = self.get_file_ops(oldfd) else {
+            return Err(code::EBADF);
+        };
+        // Duplicate first so a failure leaves the original target intact.
+        let file2 = file.dup(close_on_exec)?;
+        if self.is_valid_fd(newfd) {
+            Ok(self.fds[newfd as usize].replace(file2))
+        } else {
+            let fd = self.alloc_fd_from(newfd as usize, file2);
+            debug_assert_eq!(fd, newfd);
+            Ok(None)
+        }
+    }
+
     /// Free file descriptor
     pub fn free_fd(&mut self, fd: c_int) -> Result<(), Error> {
         // close stdio is allowed
